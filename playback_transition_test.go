@@ -21,6 +21,14 @@ func TestMatchesPlaybackEndRejectsStaleStream(t *testing.T) {
 	if e.MatchesPlaybackEnd(7, 41) {
 		t.Fatal("stale stream handle should not match")
 	}
+	e.asioSession.Store(3) // pending reset for session 2
+	if !e.MatchesPlaybackEnd(7, 42) {
+		t.Fatal("an input-only ASIO reset must leave system playback intact")
+	}
+	e.outputMode = OUTPUT_ASIO
+	if e.MatchesPlaybackEnd(7, 42) {
+		t.Fatal("an ASIO output reset must suppress playback end")
+	}
 	if (&AudioEngine{}).MatchesPlaybackEnd(0, 0) {
 		t.Fatal("empty engine should not accept an end notification")
 	}

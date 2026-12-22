@@ -129,7 +129,7 @@ func parseSVGPath(value string) ([]svgPoint, error) {
 	var x, y float64
 	command := ""
 	for i := 0; i < len(tokens); {
-		if strings.ContainsAny(tokens[i], "MmLlHhVvZz") {
+		if strings.ContainsAny(tokens[i], "MmLlHhVvCcZz") {
 			command = tokens[i]
 			i++
 			if command == "Z" || command == "z" {
@@ -166,6 +166,28 @@ func parseSVGPath(value string) ([]svgPoint, error) {
 			} else if command == "m" {
 				command = "l"
 			}
+		case "C", "c":
+			var p [6]float64
+			for j := range p {
+				v, err := read()
+				if err != nil {
+					return nil, err
+				}
+				if command == "c" {
+					v += [2]float64{x, y}[j%2]
+				}
+				p[j] = v
+			}
+			// Flatten the cubic at icon scale before supersampling.
+			for j := 1; j <= 8; j++ {
+				t := float64(j) / 8
+				u := 1 - t
+				points = append(points, svgPoint{
+					u*u*u*x + 3*u*u*t*p[0] + 3*u*t*t*p[2] + t*t*t*p[4],
+					u*u*u*y + 3*u*u*t*p[1] + 3*u*t*t*p[3] + t*t*t*p[5],
+				})
+			}
+			x, y = p[4], p[5]
 		case "H", "h":
 			a, e := read()
 			if e != nil {
@@ -332,11 +354,23 @@ func parseSVGIcon(data []byte) (parsedSVGIcon, error) {
 		icon.polylines = append(icon.polylines, svgPolylineGeometry{points: points, width: width})
 	}
 	for _, path := range document.Paths {
-		points, err := parseSVGPath(path.D)
+		// Closed, nested contours in Fluent icons form holes. Connect
+		// them with retraced edges so the even-odd test ignores the joins.
+		parts := strings.Split(strings.TrimSuffix(strings.TrimSpace(path.D), "Z"), "Z")
+		points, err := parseSVGPath(parts[0])
 		if err != nil {
 			return parsedSVGIcon{}, err
 		}
 		if !strings.EqualFold(strings.TrimSpace(path.Fill), "none") && strings.TrimSpace(path.Fill) != "" {
+			for _, part := range parts[1:] {
+				loop, err := parseSVGPath(part)
+				if err != nil {
+					return parsedSVGIcon{}, err
+				}
+				points = append(points, points[0])
+				points = append(points, loop...)
+				points = append(points, loop[0])
+			}
 			icon.polygons = append(icon.polygons, points)
 		}
 		if !strings.EqualFold(strings.TrimSpace(path.Stroke), "none") && strings.TrimSpace(path.Stroke) != "" {
@@ -486,8 +520,6 @@ func svgThemeIconTint(name string, day bool) color.NRGBA {
 		}
 		return color.NRGBA{R: 224, G: 174, B: 74, A: 255}
 	}
-	if day {
-		return color.NRGBA{R: 57, G: 150, B: 222, A: 255}
-	}
-	return color.NRGBA{R: 126, G: 198, B: 248, A: 255}
+	_, muted := themeInk(day)
+	return iconColor(muted)
 }

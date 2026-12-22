@@ -73,6 +73,7 @@ func loadLanguage(dir, system string) {
 	languagePreference = pref
 	displayLanguage = resolveLanguage(pref, system)
 }
+
 // Localize menus and dialogs. The player workspace uses English labels directly.
 func tr(key string) string {
 	if row, ok := messages[key]; ok {
@@ -85,36 +86,4 @@ func playlistDisplayName(p Playlist) string {
 		return tr("Default playlist")
 	}
 	return p.Name
-}
-func (a *App) selectLanguage(code string) {
-	if !validPreference(code) || code == languagePreference {
-		return
-	}
-	dir := stateConfigDir()
-	err := os.MkdirAll(dir, 0755)
-	if err == nil {
-		err = os.WriteFile(filepath.Join(dir, "language.txt"), []byte(code+"\n"), 0644)
-	}
-	if err != nil {
-		messageBox(a.hwnd, tr("无法保存设置：")+err.Error(), appTitle, MB_OK|MB_ICONERROR)
-		return
-	}
-	languagePreference = code
-	messageBox(a.hwnd, tr("Language saved. The change takes effect the next time you open the player."), tr("Language"), MB_OK)
-}
-func appendLanguageMenu(parent uintptr) {
-	m, _, _ := procCreatePopupMenu.Call()
-	if m == 0 {
-		return
-	}
-	labels := []string{tr("Follow Windows"), "English", "简体中文", "繁體中文"}
-	for i, code := range localeCodes {
-		flags := uintptr(MF_STRING)
-		if languagePreference == code {
-			flags |= MF_CHECKED
-		}
-		procAppendMenuW.Call(m, flags, uintptr(6200+i), uintptr(unsafe.Pointer(utf16Ptr(labels[i]))))
-	}
-	procAppendMenuW.Call(parent, MF_SEPARATOR, 0, 0)
-	procAppendMenuW.Call(parent, 0x10, m, uintptr(unsafe.Pointer(utf16Ptr(tr("Language")+" / Language"))))
 }

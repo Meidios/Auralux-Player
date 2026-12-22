@@ -39,26 +39,46 @@ func buttonHoverProc(hwnd uintptr, msg uint32, wp, lp, id, data uintptr) uintptr
 	r, _, _ := defaultSubclass.Call(hwnd, uintptr(msg), wp, lp)
 	return r
 }
-func drawDialogButton(dc uintptr, r RECT, label string, font uintptr, dpi uint32, hover, pressed, focus, disabled bool) {
-	bg, border, fg := cSurfaceRaised, cBorder, cText
+func drawDialogButton(dc uintptr, r RECT, label string, font uintptr, dpi uint32, hover, pressed, focus, disabled, primary bool) {
+	bg, fg := cCard, cText
 	if hover {
-		bg = cPanel2
-		border = cAccent
+		bg = cHover
 	}
 	if pressed {
-		bg = cBlueDark
-		border = cAccent
+		bg = cPressed
 	}
-	if focus {
-		border = cAccent
+	if primary && !disabled {
+		bg, fg = cAction, cOnAction
+		if hover {
+			bg = cActionHover
+		}
+		if pressed {
+			bg = cActionPressed
+		}
 	}
 	if disabled {
-		fg = cFaint
+		fg = cDisabled
+		bg = cDisabledFill
 	}
 	fill(dc, r, cBG)
-	fillRound(dc, r, scaleDPI(5, dpi), bg)
-	strokeRound(dc, r, scaleDPI(5, dpi), border, 1)
-	text(dc, label, r, font, fg, DT_CENTER|DT_VCENTER|DT_SINGLELINE)
+	radius := scaleDPI(controlRadius, dpi)
+	if focus && !disabled {
+		strokeRound(dc, r, radius, cText, max(1, scaleDPI(1, dpi)))
+	}
+	pad := scaleDPI(2, dpi)
+	box := inflateRect(r, -pad, -pad)
+	fillRound(dc, box, radius-pad, bg)
+	if theApp != nil && theApp.themeMode == 1 && (!primary || disabled) {
+		edge := cBorder
+		if hover {
+			edge = cText
+		}
+		if disabled {
+			edge = cDisabledEdge
+		}
+		strokeRound(dc, box, radius-pad, edge, 1)
+	}
+	text(dc, label, box, font, fg, DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
 }
 func ownerButton(lp uintptr, dpi uint32) bool {
 	if lp == 0 {
@@ -69,7 +89,7 @@ func ownerButton(lp uintptr, dpi uint32) bool {
 		return false
 	}
 	font, _, _ := procSendMessageW.Call(it.hwnd, 0x31, 0, 0)
-	drawDialogButton(it.dc, it.rect, nameDialogText(it.hwnd), font, dpi, hotButton == it.hwnd, it.state&1 != 0, it.state&0x10 != 0, it.state&4 != 0)
+	drawDialogButton(it.dc, it.rect, nameDialogText(it.hwnd), font, dpi, hotButton == it.hwnd, it.state&1 != 0, it.state&0x10 != 0, it.state&4 != 0, it.id == IDOK || it.id == IDYES)
 	return true
 }
 func themeChild(h uintptr, dark bool) {
@@ -139,8 +159,10 @@ func modalProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		selectObject(dc, old)
 		releaseDC.Call(hwnd, dc)
 		bodyH := maxi32(s(34), rectH(r)+s(6))
-		if bodyH > s(240) {
+		bodyStyle := uintptr(WS_CHILD | WS_VISIBLE | 0x0800 | 0x0004 | 0x0040)
+		if bodyH > s(240) || rectW(r) > s(360) {
 			bodyH = s(240)
+			bodyStyle |= 0x00200000 | WS_TABSTOP
 		}
 		w := s(440)
 		clientH := s(66) + bodyH
@@ -161,7 +183,7 @@ func modalProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		ico, _, _ := procLoadIconW.Call(0, icon)
 		img := createDialogControl(hwnd, "STATIC", "", WS_CHILD|WS_VISIBLE|3, 0, s(16), s(16), s(32), s(32), 0)
 		procSendMessageW.Call(img, 0x170, ico, 0)
-		body := createDialogControl(hwnd, "EDIT", windowsLines(n.body), WS_CHILD|WS_VISIBLE|0x0800|0x0004|0x0040, 0, s(60), s(16), s(360), bodyH, 0)
+		body := createDialogControl(hwnd, "EDIT", windowsLines(n.body), bodyStyle, 0, s(60), s(16), s(360), bodyH, 0)
 		procSendMessageW.Call(body, WM_SETFONT, n.font, 1)
 		add := func(id uintptr, label string, right int32) uintptr {
 			b := createDialogControl(hwnd, "BUTTON", label, WS_TABSTOP|WS_VISIBLE|WS_CHILD|0xb, 0, w-s(right), clientH-s(42), s(80), s(30), id)
@@ -216,19 +238,24 @@ func comboFaceProc(hwnd uintptr, msg uint32, wp, lp, id, data uintptr) uintptr {
 		}
 		var r RECT
 		procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
-		s := func(v int32) int32 { return scaleDPI(v, theApp.currentDPI()) }
-		focus, _, _ := modUser32.NewProc("GetFocus").Call()
+		dpi, bg := theApp.help.dpi, cBG
+		if data != 0 {
+			dpi, bg = theApp.settings.dpi, cPanel
+		}
+		font, _, _ := procSendMessageW.Call(hwnd, 0x31, 0, 0)
+		s := func(v int32) int32 { return scaleDPI(v, dpi) }
+		focus, _, _ := getFocusWindow.Call()
 		edge := cBorder
 		if focus == hwnd {
-			edge = cAccent
+			edge = cText
 		}
-		fill(dc, r, cBG)
-		fillRound(dc, r, s(5), cSurfaceRaised)
-		strokeRound(dc, r, s(5), edge, 1)
-		drawUIAsset(dc, theApp.uiImages, "chevron_down", makeRect(r.Right-s(25), (rectH(r)-s(16))/2, s(16), s(16)))
+		fill(dc, r, bg)
+		fillRound(dc, r, s(7), cCard)
+		strokeRound(dc, r, s(7), edge, 1)
+		theApp.vectorAt(dc, "work_down", "chevron_down", makeRect(r.Right-s(25), (rectH(r)-s(16))/2, s(16), s(16)), s(16), s(16), cMuted)
 		r.Left += s(10)
 		r.Right -= s(29)
-		text(dc, nameDialogText(hwnd), r, theApp.help.font, cText, DT_LEFT|DT_SINGLELINE|DT_VCENTER)
+		text(dc, nameDialogText(hwnd), r, font, cText, DT_LEFT|DT_SINGLELINE|DT_VCENTER)
 		return 0
 	}
 	v, _, _ := defaultSubclass.Call(hwnd, uintptr(msg), wp, lp)

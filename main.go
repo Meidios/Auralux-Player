@@ -23,6 +23,7 @@ const (
 	msgUpdateEvent    = WM_APP + 6
 	msgUpdateProgress = WM_APP + 7
 	msgUpdateStartup  = WM_APP + 8
+	msgDetailsReady   = WM_APP + 9
 )
 
 // A link-time override lets isolated QA builds run beside the installed player.
@@ -48,28 +49,35 @@ func main() {
 
 	hInstance := getModuleHandle()
 	className := utf16Ptr(windowClass)
-	icon := loadAppIcon()
+	initialDPI := systemDPI()
 	wc := WNDCLASSEX{
 		CbSize:        uint32(unsafe.Sizeof(WNDCLASSEX{})),
 		Style:         CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
 		LpfnWndProc:   syscall.NewCallback(wndProc),
 		HInstance:     hInstance,
-		HIcon:         icon,
+		HIcon:         appIcon(scaleDPI(32, initialDPI)),
 		HCursor:       mustLoadCursor(IDC_ARROW),
 		LpszClassName: className,
-		HIconSm:       icon,
+		HIconSm:       appIcon(scaleDPI(16, initialDPI)),
 	}
 	if r, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
 		return
 	}
 
+	if installMode == "installed" {
+		if err := importInstalledConfig(executableDir(), stateConfigDir()); err != nil {
+			appendAppLog("WARN", "Could not import previous settings: "+err.Error())
+		}
+	}
 	loadLanguage(stateConfigDir(), windowsDisplayLanguage())
 	app := NewApp()
 	// OLE drag and drop is what lets a playlist row be dragged out to Explorer;
 	// without it the player still runs, the export gestures just report that the
 	// system refused to start.
 	app.oleReady = oleInitialize()
-	initialDPI := systemDPI()
+	if app.oleReady {
+		defer modOle32.NewProc("OleUninitialize").Call()
+	}
 	app.setDPI(initialDPI)
 	app.pendingOpen = startupFiles
 	theApp = app
@@ -89,8 +97,12 @@ func main() {
 			app.setDPI(uint32(dpi))
 		}
 	}
+	setWindowIcons(hwnd, app.currentDPI())
 	setWindowThemeMode(hwnd, app.themeMode == 0)
 	procDragAcceptFiles.Call(hwnd, 1)
+	if app.oleReady && !app.registerFileTarget() {
+		appendAppLog("WARN", "OLE drop target unavailable, using WM_DROPFILES.")
+	}
 	procTimeBeginPeriod.Call(1)
 	defer procTimeEndPeriod.Call(1)
 
@@ -99,22 +111,10 @@ func main() {
 	// posted message instead, coalescing outstanding ticks so the queue cannot
 	// grow without bound. Keep analysis at 120 Hz; onTick composes the expensive
 	// LINE phosphor surface every second tick for an evenly paced 60 fps output.
+	app.analysis = startAnalysis(app.engine)
+	defer app.analysis.shutdown()
 	renderTickerStop := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(time.Second / 120)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				app.renderTickSerial.Add(1)
-				if app.renderTickQueued.CompareAndSwap(false, true) {
-					postMessage(hwnd, msgRenderTick, 0, 0)
-				}
-			case <-renderTickerStop:
-				return
-			}
-		}
-	}()
+	go app.runFrameClock(hwnd, renderTickerStop)
 	defer close(renderTickerStop)
 
 	showCmd := uintptr(SW_SHOW)
@@ -132,36 +132,16 @@ func main() {
 		if int32(r) <= 0 {
 			break
 		}
-		if app.help.hwnd != 0 {
-			if handled, _, _ := procIsDialogMessage.Call(app.help.hwnd, uintptr(unsafe.Pointer(&msg))); handled != 0 {
-				continue
-			}
+		if app.settingsMessage(&msg) || app.helpMessage(&msg) {
+			continue
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
+	app.launchPendingInstaller()
 }
 
 func mustLoadCursor(id uintptr) uintptr { r, _, _ := procLoadCursorW.Call(0, id); return r }
-func loadAppIcon() uintptr {
-	// Resource ID 1 is embedded in the EXE so Windows Explorer and Open With
-	// can display the app icon even when the external ICO is not beside it.
-	if h := getModuleHandle(); h != 0 {
-		r, _, _ := procLoadImageW.Call(h, 1, IMAGE_ICON, 64, 64, 0)
-		if r != 0 {
-			return r
-		}
-	}
-	p := filepath.Join(executableDir(), "Auralux.ico")
-	if _, err := os.Stat(p); err == nil {
-		r, _, _ := procLoadImageW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(p))), IMAGE_ICON, 64, 64, LR_LOADFROMFILE)
-		if r != 0 {
-			return r
-		}
-	}
-	r, _, _ := procLoadIconW.Call(0, 32512)
-	return r
-}
 
 func forwardToExistingInstance(paths []string) {
 	className := utf16Ptr(windowClass)
@@ -240,6 +220,9 @@ func setWindowThemeMode(hwnd uintptr, dark bool) {
 
 func wndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
 	if theApp != nil {
+		if handled, result := theApp.frameMessage(hwnd, msg, wparam, lparam); handled {
+			return result
+		}
 		if handled, result := theApp.handleMessage(hwnd, msg, wparam, lparam); handled {
 			return result
 		}

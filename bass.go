@@ -7,32 +7,35 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
 const (
-	BASS_UNICODE             = 0x80000000
-	BASS_SAMPLE_FLOAT        = 0x00000100
-	BASS_SAMPLE_MONO         = 0x00000002
-	BASS_SAMPLE_LOOP         = 0x00000004
-	BASS_STREAM_PRESCAN      = 0x00020000
-	BASS_STREAM_DECODE       = 0x00200000
-	BASS_POS_BYTE            = 0
-	BASS_ACTIVE_STOPPED      = 0
-	BASS_ACTIVE_PLAYING      = 1
-	BASS_ACTIVE_STALLED      = 2
-	BASS_ACTIVE_PAUSED       = 3
-	BASS_DATA_FFT2048        = 0x80000003
-	BASS_DATA_FFT4096        = 0x80000004
-	BASS_DATA_FFT8192        = 0x80000005
-	BASS_DATA_FFT16384       = 0x80000006
-	BASS_DATA_FFT_INDIVIDUAL = 0x00000010
-	BASS_DATA_FFT_REMOVEDC   = 0x00000040
-	BASS_ERROR_ALREADY       = 14
+	BASS_UNICODE              = 0x80000000
+	BASS_SAMPLE_FLOAT         = 0x00000100
+	BASS_SAMPLE_MONO          = 0x00000002
+	BASS_SAMPLE_LOOP          = 0x00000004
+	BASS_STREAM_PRESCAN       = 0x00020000
+	BASS_STREAM_DECODE        = 0x00200000
+	BASS_POS_BYTE             = 0
+	BASS_ACTIVE_STOPPED       = 0
+	BASS_ACTIVE_PLAYING       = 1
+	BASS_ACTIVE_STALLED       = 2
+	BASS_ACTIVE_PAUSED        = 3
+	BASS_ACTIVE_PAUSED_DEVICE = 4
+	BASS_DATA_FFT2048         = 0x80000003
+	BASS_DATA_FFT4096         = 0x80000004
+	BASS_DATA_FFT8192         = 0x80000005
+	BASS_DATA_FFT16384        = 0x80000006
+	BASS_DATA_FFT_INDIVIDUAL  = 0x00000010
+	BASS_DATA_FFT_REMOVEDC    = 0x00000040
+	BASS_ERROR_ALREADY        = 14
 
 	// Keep playback analysis close to the audio that is actually heard.
 	// BASS defaults to a 500 ms stream buffer and 100 ms update period, which
@@ -143,12 +146,15 @@ type StereoPoint struct {
 }
 
 type AudioEngine struct {
-	mu sync.Mutex
+	probeMu sync.RWMutex
+	closing atomic.Bool
+	mu      sync.Mutex
 
 	bassDLL *syscall.DLL
 	loudDLL *syscall.DLL
 	asioDLL *syscall.DLL
 
+	pStart, pIsStarted   *syscall.Proc
 	pInit                *syscall.Proc
 	pFree                *syscall.Proc
 	pSetConfig           *syscall.Proc
@@ -165,6 +171,7 @@ type AudioEngine struct {
 	pChannelGetPos       *syscall.Proc
 	pChannelSetPos       *syscall.Proc
 	pChannelGetInfo      *syscall.Proc
+	pChannelGetTags      *syscall.Proc
 	pChannelSetDSP       *syscall.Proc
 	pChannelRemoveDSP    *syscall.Proc
 	pChannelFlags        *syscall.Proc
@@ -187,6 +194,8 @@ type AudioEngine struct {
 	pASIOInit              *syscall.Proc
 	pASIOFree              *syscall.Proc
 	pASIOSetWindow         *syscall.Proc
+	pASIOSetNotify         *syscall.Proc
+	pASIOIsStarted         *syscall.Proc
 	pASIOStart             *syscall.Proc
 	pASIOStop              *syscall.Proc
 	pASIOControlPanel      *syscall.Proc
@@ -198,42 +207,47 @@ type AudioEngine struct {
 	pLoudGetLevel *syscall.Proc
 	pLoudStop     *syscall.Proc
 
-	hwnd                 uintptr
-	stream               uint32
-	analysisStream       uint32
-	dsp                  uint32
-	loud                 uint32
-	sampleRate           uint32
-	channels             uint32
-	totalBytes           uint64
-	currentFile          string
-	currentLoop          bool
-	selectedDevice       int
-	initializedDevices   map[int]bool
-	outputMode           int
-	asioDevice           int
-	inputMode            int
-	inputDevice          int
-	inputASIODevice      int
-	inputHandle          uint32
-	inputRate            uint32
-	inputChannels        uint32
-	dspChannel           uint32
-	volumeDSP            uint32
-	asioInitialized      bool
-	asioStarted          bool
-	asioPaused           bool
-	streamGeneration     uint64
-	nextStreamGeneration uint64
-	stereoMu             sync.RWMutex
-	stereoPoints         []StereoPoint
-	stereoSequence       uint64
-	correlationWindow    correlationAccumulator
-	fftBuffer            [8192]float32
-	fftIndividual        []float32
-	correlationBits      atomic.Uint32
-	liveWaveRing         [liveWaveRingSize]liveWaveSlot
-	liveWaveWrite        atomic.Uint64
+	hwnd                            uintptr
+	stream                          uint32
+	analysisStream                  uint32
+	dsp                             uint32
+	loud                            uint32
+	sampleRate                      uint32
+	channels                        uint32
+	totalBytes                      uint64
+	currentFile                     string
+	currentLoop                     bool
+	selectedDevice                  int
+	initializedDevices              map[int]bool
+	outputInterrupted               bool
+	outputMode                      int
+	asioDevice                      int
+	inputMode                       int
+	inputDevice                     int
+	inputASIODevice                 int
+	inputHandle                     uint32
+	inputRate                       uint32
+	inputChannels                   uint32
+	dspChannel                      uint32
+	asioInitialized                 bool
+	asioSession                     atomic.Uint64
+	outputBlocks                    atomic.Uint64
+	asioOutputWatch, asioInputWatch asioWatch
+	asioStarted                     bool
+	asioPaused                      bool
+	asioBound                       uint32 // output decoder, independent of the input/driver clock
+	streamGeneration                uint64
+	nextStreamGeneration            uint64
+	stereoMu                        sync.RWMutex
+	stereoPoints                    []StereoPoint
+	stereoSequence                  uint64
+	correlationWindow               correlationAccumulator
+	fftBuffer                       [8192]float32
+	fftIndividual                   []float32
+	correlationBits                 atomic.Uint32
+	correlationValid                bool // protected by stereoMu
+	liveWaveRing                    [liveWaveRingSize]liveWaveSlot
+	liveWaveWrite                   atomic.Uint64
 
 	volumeBits    atomic.Uint32
 	peakLBits     atomic.Uint32
@@ -242,9 +256,12 @@ type AudioEngine struct {
 	rmsRBits      atomic.Uint32
 	clipCount     atomic.Uint64
 	samplesSeen   atomic.Uint64
+	rangeMeter    atomic.Pointer[rangeMeter]
 	ready         atomic.Bool
 	inputActive   atomic.Bool
 	analysisChans atomic.Uint32
+	analysisMask  uint32 // copied once per analysis handle under mu
+	analysisEpoch atomic.Uint64
 	analysisRate  atomic.Uint32
 }
 
@@ -285,6 +302,17 @@ func findProc(dll *syscall.DLL, name string) (*syscall.Proc, error) {
 func (e *AudioEngine) Load(runtimeDir string, hwnd uintptr) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.closing.Load() || e.ready.Load() {
+		return errors.New("The audio engine is already running or closing.")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer func() {
+		if !e.ready.Load() {
+			e.releaseRuntimeLocked()
+		}
+	}()
+	e.outputInterrupted = false
 	e.hwnd = hwnd
 
 	bassPath := filepath.Join(runtimeDir, "bass.dll")
@@ -319,12 +347,14 @@ func (e *AudioEngine) Load(runtimeDir string, hwnd uintptr) error {
 		dll  *syscall.DLL
 		name string
 	}{
+		{&e.pStart, bass, "BASS_Start"}, {&e.pIsStarted, bass, "BASS_IsStarted"},
 		{&e.pInit, bass, "BASS_Init"}, {&e.pFree, bass, "BASS_Free"}, {&e.pSetConfig, bass, "BASS_SetConfig"}, {&e.pErrorGetCode, bass, "BASS_ErrorGetCode"},
 		{&e.pStreamCreate, bass, "BASS_StreamCreate"}, {&e.pStreamCreateFile, bass, "BASS_StreamCreateFile"}, {&e.pStreamFree, bass, "BASS_StreamFree"},
 		{&e.pChannelPlay, bass, "BASS_ChannelPlay"}, {&e.pChannelPause, bass, "BASS_ChannelPause"}, {&e.pChannelStop, bass, "BASS_ChannelStop"},
 		{&e.pChannelIsActive, bass, "BASS_ChannelIsActive"}, {&e.pChannelGetData, bass, "BASS_ChannelGetData"},
 		{&e.pChannelGetLength, bass, "BASS_ChannelGetLength"}, {&e.pChannelGetPos, bass, "BASS_ChannelGetPosition"},
 		{&e.pChannelSetPos, bass, "BASS_ChannelSetPosition"}, {&e.pChannelGetInfo, bass, "BASS_ChannelGetInfo"},
+		{&e.pChannelGetTags, bass, "BASS_ChannelGetTags"},
 		{&e.pChannelSetDSP, bass, "BASS_ChannelSetDSP"}, {&e.pChannelRemoveDSP, bass, "BASS_ChannelRemoveDSP"},
 		{&e.pChannelFlags, bass, "BASS_ChannelFlags"}, {&e.pChannelSetSync, bass, "BASS_ChannelSetSync"},
 		{&e.pChannelUpdate, bass, "BASS_ChannelUpdate"}, {&e.pPluginLoad, bass, "BASS_PluginLoad"},
@@ -349,6 +379,8 @@ func (e *AudioEngine) Load(runtimeDir string, hwnd uintptr) error {
 			{&e.pASIOInit, "BASS_ASIO_Init"},
 			{&e.pASIOFree, "BASS_ASIO_Free"},
 			{&e.pASIOSetWindow, "BASS_ASIO_SetWindow"},
+			{&e.pASIOSetNotify, "BASS_ASIO_SetNotify"},
+			{&e.pASIOIsStarted, "BASS_ASIO_IsStarted"},
 			{&e.pASIOStart, "BASS_ASIO_Start"},
 			{&e.pASIOStop, "BASS_ASIO_Stop"},
 			{&e.pASIOControlPanel, "BASS_ASIO_ControlPanel"},
@@ -444,14 +476,34 @@ func (e *AudioEngine) lastASIOError() int {
 }
 
 func (e *AudioEngine) Close() {
+	e.closing.Store(true)
+	e.probeMu.Lock()
+	defer e.probeMu.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.bassDLL == nil {
+		return
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	e.ready.Store(false)
 	e.stopInputLocked(false)
 	e.freeStreamLocked()
 	e.freeASIODriverLocked()
-	if e.pFree != nil {
-		e.pFree.Call()
+	globalEngine.CompareAndSwap(e, nil)
+	e.releaseRuntimeLocked()
+}
+
+// BASS_Free applies to the calling thread's selected device only. The same
+// cleanup is needed after a partial startup, before another initialization.
+func (e *AudioEngine) releaseRuntimeLocked() {
+	for device := range e.initializedDevices {
+		if ok, _, _ := e.pSetDevice.Call(uintptr(device)); ok != 0 {
+			e.pFree.Call()
+		}
+		delete(e.initializedDevices, device)
 	}
+	e.selectedDevice = -1
 	if e.asioDLL != nil {
 		e.asioDLL.Release()
 		e.asioDLL = nil
@@ -464,29 +516,35 @@ func (e *AudioEngine) Close() {
 		e.bassDLL.Release()
 		e.bassDLL = nil
 	}
-	e.ready.Store(false)
-	globalEngine.Store(nil)
 }
 
 func (e *AudioEngine) stopASIOStreamLocked() {
 	if e.outputMode != OUTPUT_ASIO || !e.asioInitialized {
 		return
 	}
-	if e.asioStarted && e.pASIOStop != nil {
+	if e.asioStarted && e.inputMode != INPUT_ASIO && e.pASIOStop != nil {
 		e.pASIOStop.Call()
+		e.asioStarted = false
 	}
-	e.asioStarted = false
-	e.asioPaused = false
+	e.resetASIOOutputLocked()
+}
+
+func (e *AudioEngine) resetASIOOutputLocked() {
+	e.asioOutputWatch = asioWatch{}
 	if e.pASIOChannelReset != nil {
-		// Disable/unjoin all outputs before releasing/rebinding a BASS decode stream.
-		e.pASIOChannelReset.Call(0, uintptr(^uint32(0)), BASS_ASIO_RESET_ENABLE|BASS_ASIO_RESET_JOIN)
+		e.pASIOChannelReset.Call(0, uintptr(^uint32(0)), BASS_ASIO_RESET_ENABLE|BASS_ASIO_RESET_JOIN|BASS_ASIO_RESET_PAUSE)
 	}
+	e.asioBound = 0
+	e.asioPaused = false
 }
 
 func (e *AudioEngine) freeASIODriverLocked() {
 	if !e.asioInitialized {
 		return
 	}
+	e.asioSession.Store(0)
+	e.pASIOSetNotify.Call(0, 0)
+	e.asioOutputWatch, e.asioInputWatch = asioWatch{}, asioWatch{}
 	if e.asioStarted && e.pASIOStop != nil {
 		e.pASIOStop.Call()
 	}
@@ -497,6 +555,7 @@ func (e *AudioEngine) freeASIODriverLocked() {
 		e.pASIOFree.Call()
 	}
 	e.asioInitialized = false
+	e.asioBound = 0
 	e.asioStarted = false
 	e.asioPaused = false
 	e.asioDevice = -1
@@ -513,7 +572,6 @@ func (e *AudioEngine) freeStreamLocked() {
 		if e.dspChannel == e.stream {
 			e.detachAnalysisLocked()
 		}
-		e.removePlaybackVolumeDSPLocked()
 		e.pStreamFree.Call(uintptr(e.stream))
 	}
 	if e.analysisStream != 0 {
@@ -538,7 +596,9 @@ func (e *AudioEngine) freePreparedStreamLocked(s preparedPlaybackStream) {
 func (e *AudioEngine) preparePlaybackStreamLocked(path string, loop bool) (preparedPlaybackStream, error) {
 	var prepared preparedPlaybackStream
 	if e.outputMode == OUTPUT_SYSTEM && e.selectedDevice >= 0 {
-		e.pSetDevice.Call(uintptr(e.selectedDevice))
+		if ok, _, _ := e.pSetDevice.Call(uintptr(e.selectedDevice)); ok == 0 {
+			return prepared, errOutputInterrupted
+		}
 	}
 
 	flags := uintptr(BASS_SAMPLE_FLOAT | BASS_STREAM_PRESCAN | BASS_UNICODE)
@@ -554,6 +614,13 @@ func (e *AudioEngine) preparePlaybackStreamLocked(path string, loop bool) (prepa
 		return prepared, fmt.Errorf("Could not open audio file (BASS error %d)", e.lastError())
 	}
 	prepared.stream = uint32(r)
+	// Keep gain attached until StreamFree, including during input changes and
+	// hot swaps. Both analysis DSPs run before this single gain stage.
+	if dsp, _, _ := e.pChannelSetDSP.Call(r, globalVolumeDSPCallback, 0, 0); dsp == 0 {
+		code := e.lastError()
+		e.freePreparedStreamLocked(prepared)
+		return preparedPlaybackStream{}, fmt.Errorf("Could not apply playback volume (BASS error %d)", code)
+	}
 	prepared.path = path
 	prepared.loop = loop
 
@@ -615,14 +682,11 @@ func (e *AudioEngine) detachCurrentProcessingLocked() {
 	if e.dspChannel == e.stream {
 		e.detachAnalysisLocked()
 	}
-	e.removePlaybackVolumeDSPLocked()
 }
 
 func (e *AudioEngine) attachCurrentProcessingLocked() {
 	if !e.inputActive.Load() {
 		e.attachAnalysisLocked(e.stream)
-	} else {
-		e.ensurePlaybackVolumeDSPLocked()
 	}
 }
 
@@ -641,10 +705,18 @@ func (e *AudioEngine) initASIODriverLocked(index int) error {
 	}
 	r, _, _ := e.pASIOInit.Call(uintptr(index), BASS_ASIO_ALLOUTPUTS)
 	if r == 0 {
-		return fmt.Errorf("Could not initialize ASIO device (BASSASIO error %d)", e.lastASIOError())
+		return e.asioInitErrorLocked(index, e.lastASIOError())
 	}
 	e.asioInitialized = true
 	e.asioDevice = index
+	// Callbacks from a released driver MUST NOT invalidate a later selection.
+	token := asioSequence.Add(2)
+	e.asioSession.Store(token)
+	if ok, _, _ := e.pASIOSetNotify.Call(asioNotifyCallback, uintptr(token)); ok == 0 {
+		// Older drivers may decline notifications. Device and DSP polling
+		// continue even if this session has no registered callback.
+		e.asioSession.Store(0)
+	}
 	e.asioStarted = false
 	e.asioPaused = false
 	return nil
@@ -661,6 +733,7 @@ func (e *AudioEngine) configureASIOStreamLocked() error {
 	if r == 0 {
 		return fmt.Errorf("Could not connect ASIO output channels 1/2 (BASSASIO error %d)", e.lastASIOError())
 	}
+	e.asioBound = e.stream
 	return nil
 }
 
@@ -672,6 +745,7 @@ func (e *AudioEngine) analysisHandleLocked() uint32 {
 }
 
 func (e *AudioEngine) detachAnalysisLocked() {
+	e.analysisEpoch.Add(1)
 	if e.dsp != 0 && e.dspChannel != 0 && e.pChannelRemoveDSP != nil {
 		e.pChannelRemoveDSP.Call(uintptr(e.dspChannel), uintptr(e.dsp))
 	}
@@ -679,23 +753,10 @@ func (e *AudioEngine) detachAnalysisLocked() {
 		e.pLoudStop.Call(uintptr(e.loud))
 	}
 	e.dsp, e.loud, e.dspChannel = 0, 0, 0
+	e.rangeMeter.Store(nil)
+	e.analysisMask = 0
 	e.analysisChans.Store(0)
 	e.analysisRate.Store(0)
-}
-
-func (e *AudioEngine) ensurePlaybackVolumeDSPLocked() {
-	if e.stream == 0 || e.volumeDSP != 0 || e.pChannelSetDSP == nil {
-		return
-	}
-	d, _, _ := e.pChannelSetDSP.Call(uintptr(e.stream), globalVolumeDSPCallback, 0, 1)
-	e.volumeDSP = uint32(d)
-}
-
-func (e *AudioEngine) removePlaybackVolumeDSPLocked() {
-	if e.stream != 0 && e.volumeDSP != 0 && e.pChannelRemoveDSP != nil {
-		e.pChannelRemoveDSP.Call(uintptr(e.stream), uintptr(e.volumeDSP))
-	}
-	e.volumeDSP = 0
 }
 
 func (e *AudioEngine) attachAnalysisLocked(handle uint32) {
@@ -711,78 +772,27 @@ func (e *AudioEngine) attachAnalysisLocked(handle uint32) {
 	if ok, _, _ := e.pChannelGetInfo.Call(uintptr(handle), uintptr(unsafe.Pointer(&info))); ok != 0 {
 		e.analysisChans.Store(info.Chans)
 		e.analysisRate.Store(info.Freq)
+		e.analysisMask = e.speakerMaskLocked(handle, info)
 		if e.inputActive.Load() {
 			e.inputRate, e.inputChannels = info.Freq, info.Chans
 		}
 	}
-	d, _, _ := e.pChannelSetDSP.Call(uintptr(handle), globalDSPCallback, 0, 0)
+	d, _, _ := e.pChannelSetDSP.Call(uintptr(handle), globalDSPCallback, 0, 1)
 	e.dsp = uint32(d)
 	e.dspChannel = handle
 	e.restartLoudLocked()
 }
 
 func (e *AudioEngine) openStreamLocked(path string, loop bool) error {
-	if e.outputMode == OUTPUT_SYSTEM && e.selectedDevice >= 0 {
-		e.pSetDevice.Call(uintptr(e.selectedDevice))
+	prepared, err := e.preparePlaybackStreamLocked(path, loop)
+	if err != nil {
+		return err
 	}
-
-	flags := uintptr(BASS_SAMPLE_FLOAT | BASS_STREAM_PRESCAN | BASS_UNICODE)
-	if e.outputMode == OUTPUT_ASIO {
-		flags |= BASS_STREAM_DECODE
-	}
-	if loop {
-		flags |= BASS_SAMPLE_LOOP
-	}
-	p := utf16Ptr(path)
-	r, _, _ := e.pStreamCreateFile.Call(0, uintptr(unsafe.Pointer(p)), 0, 0, flags)
-	if r == 0 {
-		return fmt.Errorf("Could not open audio file (BASS error %d)", e.lastError())
-	}
-	e.stream = uint32(r)
-	e.currentFile = path
-	e.currentLoop = loop
-
-	var info bassChannelInfo
-	ok, _, _ := e.pChannelGetInfo.Call(uintptr(e.stream), uintptr(unsafe.Pointer(&info)))
-	if ok == 0 {
-		e.freeStreamLocked()
-		return fmt.Errorf("Could not read stream information (BASS error %d)", e.lastError())
-	}
-	e.sampleRate, e.channels = info.Freq, info.Chans
-	length, _, _ := e.pChannelGetLength.Call(uintptr(e.stream), BASS_POS_BYTE)
-	e.totalBytes = uint64(length)
-	e.nextStreamGeneration++
-	e.streamGeneration = e.nextStreamGeneration
-	if syncHandle, _, _ := e.pChannelSetSync.Call(
-		uintptr(e.stream), BASS_SYNC_END, 0,
-		globalPlaybackEndCallback, uintptr(e.streamGeneration),
-	); syncHandle == 0 {
-		e.freeStreamLocked()
-		return fmt.Errorf("Could not watch for end of playback (BASS error %d)", e.lastError())
-	}
+	e.installPreparedStreamLocked(prepared)
+	e.attachCurrentProcessingLocked()
 
 	if e.outputMode == OUTPUT_ASIO {
-		// A decoding channel is consumed by BASSASIO. Keep a second lightweight
-		// decode handle for FFT queries so UI spectrum reads never advance/steal
-		// samples from the actual ASIO playback stream.
-		ar, _, _ := e.pStreamCreateFile.Call(0, uintptr(unsafe.Pointer(p)), 0, 0, flags)
-		if ar == 0 {
-			e.freeStreamLocked()
-			return fmt.Errorf("Could not create ASIO analysis stream (BASS error %d)", e.lastError())
-		}
-		e.analysisStream = uint32(ar)
-	}
-
-	// The analyzer normally follows the player, but when a live input is active
-	// it follows that input instead and leaves playback untouched.
-	if !e.inputActive.Load() {
-		e.attachAnalysisLocked(e.stream)
-	} else {
-		e.ensurePlaybackVolumeDSPLocked()
-	}
-
-	if e.outputMode == OUTPUT_ASIO {
-		if err := e.configureASIOStreamLocked(); err != nil {
+		if err := e.connectPlaybackLocked(false); err != nil {
 			e.freeStreamLocked()
 			return err
 		}
@@ -796,6 +806,11 @@ func (e *AudioEngine) openStreamLocked(path string, loop bool) error {
 func (e *AudioEngine) Open(path string, loop bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if e.outputInterrupted {
+		return errOutputInterrupted
+	}
 	if !e.ready.Load() {
 		return errors.New("The audio engine is not ready.")
 	}
@@ -810,6 +825,11 @@ func (e *AudioEngine) Open(path string, loop bool) error {
 func (e *AudioEngine) ReplaceAndPlay(path string, loop bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if e.outputInterrupted {
+		return errOutputInterrupted
+	}
 	if !e.ready.Load() {
 		return errors.New("The audio engine is not ready.")
 	}
@@ -819,6 +839,7 @@ func (e *AudioEngine) ReplaceAndPlay(path string, loop bool) error {
 		return err
 	}
 	previous := e.currentPreparedStreamLocked()
+	previousBound := e.asioBound
 
 	// Move DSP/loudness processing before pre-buffering so the leading samples
 	// receive the same volume and analysis treatment as the rest of the file.
@@ -829,12 +850,18 @@ func (e *AudioEngine) ReplaceAndPlay(path string, loop bool) error {
 
 	rollback := func(swapErr error) error {
 		e.detachCurrentProcessingLocked()
+		if e.outputMode == OUTPUT_ASIO && e.asioBound == prepared.stream {
+			e.resetASIOOutputLocked()
+		}
 		e.freePreparedStreamLocked(prepared)
 		e.installPreparedStreamLocked(previous)
 		if previous.stream != 0 {
 			e.attachCurrentProcessingLocked()
-			if e.outputMode == OUTPUT_ASIO {
-				_ = e.configureASIOStreamLocked()
+			if e.outputMode == OUTPUT_ASIO && previousBound != 0 && e.asioBound != previousBound {
+				if err := e.configureASIOStreamLocked(); err != nil {
+					e.outputInterrupted = true
+					return errors.Join(swapErr, err, errOutputInterrupted)
+				}
 			}
 		}
 		return swapErr
@@ -877,6 +904,11 @@ func (e *AudioEngine) playASIOLocked() error {
 			e.pChannelSetPos.Call(uintptr(e.stream), 0, BASS_POS_BYTE)
 		}
 	}
+	if e.asioBound != e.stream {
+		if err := e.configureASIOStreamLocked(); err != nil {
+			return err
+		}
+	}
 	if !e.asioStarted {
 		r, _, _ := e.pASIOStart.Call(0, 0)
 		if r == 0 && e.lastASIOError() != BASS_ERROR_ALREADY {
@@ -899,11 +931,14 @@ func (e *AudioEngine) playASIOLocked() error {
 func (e *AudioEngine) PlayPause() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.outputInterrupted {
+		return errOutputInterrupted
+	}
 	if e.stream == 0 {
 		return errors.New("Open an audio file first.")
 	}
 	if e.outputMode == OUTPUT_ASIO {
-		if e.asioStarted && !e.asioPaused {
+		if e.asioStarted && !e.asioPaused && e.asioBound == e.stream {
 			state, _, _ := e.pChannelIsActive.Call(uintptr(e.stream))
 			if state == BASS_ACTIVE_PLAYING {
 				r, _, _ := e.pASIOChannelPause.Call(0, uintptr(^uint32(0)))
@@ -911,6 +946,7 @@ func (e *AudioEngine) PlayPause() error {
 					return fmt.Errorf("Could not pause ASIO output (BASSASIO error %d)", e.lastASIOError())
 				}
 				e.asioPaused = true
+				e.asioOutputWatch = asioWatch{}
 				return nil
 			}
 		}
@@ -934,6 +970,9 @@ func (e *AudioEngine) PlayPause() error {
 func (e *AudioEngine) Play() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.outputInterrupted {
+		return errOutputInterrupted
+	}
 	if e.stream == 0 {
 		return errors.New("Open an audio file first.")
 	}
@@ -950,10 +989,17 @@ func (e *AudioEngine) Play() error {
 func (e *AudioEngine) Stop() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.asioOutputWatch = asioWatch{}
 	if e.stream == 0 {
 		return
 	}
 	if e.outputMode == OUTPUT_ASIO {
+		// A shared driver must keep delivering input when transport stops.
+		if e.asioStarted && e.inputMode == INPUT_ASIO {
+			e.resetASIOOutputLocked()
+			e.pChannelSetPos.Call(uintptr(e.stream), 0, BASS_POS_BYTE)
+			return
+		}
 		if e.asioStarted && e.pASIOStop != nil {
 			e.pASIOStop.Call()
 		}
@@ -967,11 +1013,14 @@ func (e *AudioEngine) Stop() {
 }
 
 func (e *AudioEngine) isPlayingLocked() bool {
+	if e.outputInterrupted {
+		return false
+	}
 	if e.stream == 0 {
 		return false
 	}
 	if e.outputMode == OUTPUT_ASIO {
-		if !e.asioStarted || e.asioPaused {
+		if !e.asioStarted || e.asioPaused || e.asioBound != e.stream {
 			return false
 		}
 		r, _, _ := e.pChannelIsActive.Call(uintptr(e.stream))
@@ -990,13 +1039,18 @@ func (e *AudioEngine) IsPlaying() bool {
 func (e *AudioEngine) MatchesPlaybackEnd(generation uint64, stream uint32) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.stream != 0 && e.stream == stream && e.streamGeneration == generation
+	// RESET can arrive before the UI polls the driver. An input-only ASIO
+	// reset must not suppress a real end on the Windows output.
+	if e.outputMode == OUTPUT_ASIO && e.asioSession.Load()&1 != 0 {
+		return false
+	}
+	return !e.outputInterrupted && e.stream != 0 && e.stream == stream && e.streamGeneration == generation
 }
 
 func (e *AudioEngine) State() uintptr {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.stream == 0 {
+	if e.outputInterrupted || e.stream == 0 {
 		return BASS_ACTIVE_STOPPED
 	}
 	if e.outputMode == OUTPUT_ASIO {
@@ -1070,6 +1124,9 @@ func (e *AudioEngine) seekSecondsLocked(sec float64) {
 	if sec > max {
 		sec = max
 	}
+	if !e.inputActive.Load() {
+		e.analysisEpoch.Add(1)
+	}
 	bytes := uint64(sec * float64(e.sampleRate*e.channels*4))
 	bytes -= bytes % uint64(e.channels*4)
 	e.pChannelSetPos.Call(uintptr(e.stream), uintptr(bytes), BASS_POS_BYTE)
@@ -1101,7 +1158,42 @@ func (e *AudioEngine) ResetMeters() {
 	e.resetMetersLocked()
 	e.restartLoudLocked()
 }
+
+// Copy only the speaker mask while the analysis handle is locked. BASS owns
+// the WAVEFORMATEX pointer. Plain PCM may have only a 16-byte fmt chunk.
+func (e *AudioEngine) speakerMaskLocked(handle uint32, info bassChannelInfo) uint32 {
+	channels := info.Chans
+	const bassTagWaveFormat = 14
+	if channels <= 2 || channels > maxSpeakers || e.pChannelGetTags == nil || handle == 0 {
+		return 0
+	}
+	const bassStreamFLAC = 0x10900
+	const bassTagOGG = 2
+	if info.CType == bassStreamFLAC {
+		tags, _, _ := e.pChannelGetTags.Call(uintptr(handle), bassTagOGG)
+		return flacSpeakerMask(channels, unsafe.Pointer(tags))
+	}
+	ptr, _, _ := e.pChannelGetTags.Call(uintptr(handle), bassTagWaveFormat)
+	if ptr == 0 {
+		return 0
+	}
+	return waveSpeakerMask(unsafe.Pointer(ptr), channels)
+}
+
+func waveSpeakerMask(ptr unsafe.Pointer, channels uint32) uint32 {
+	if *(*uint16)(ptr) != 0xfffe || uint32(*(*uint16)(unsafe.Add(ptr, 2))) != channels || *(*uint16)(unsafe.Add(ptr, 16)) < 22 {
+		return 0
+	}
+	// Only PCM and IEEE float in the standard WAVE subtype namespace.
+	subtype := *(*[4]uint32)(unsafe.Add(ptr, 24))
+	if (subtype[0] != 1 && subtype[0] != 3) || subtype[1] != 0x00100000 || subtype[2] != 0xaa000080 || subtype[3] != 0x719b3800 {
+		return 0
+	}
+	return *(*uint32)(unsafe.Add(ptr, 20))
+}
+
 func (e *AudioEngine) restartLoudLocked() {
+	e.samplesSeen.Store(0)
 	handle := e.analysisHandleLocked()
 	if handle == 0 || e.pLoudStart == nil {
 		return
@@ -1109,12 +1201,19 @@ func (e *AudioEngine) restartLoudLocked() {
 	if e.loud != 0 && e.pLoudStop != nil {
 		e.pLoudStop.Call(uintptr(e.loud))
 	}
-	loudFlags := uintptr((3000 << 16) | BASS_LOUDNESS_INTEGRATED | BASS_LOUDNESS_RANGE | BASS_LOUDNESS_TRUEPEAK | BASS_LOUDNESS_AUTOFREE)
+	channels := e.analysisChans.Load()
+	meter := newMappedMeter(e.analysisRate.Load(), channels, e.analysisMask)
+	e.rangeMeter.Store(meter)
+	loudFlags := uintptr((3000 << 16) | BASS_LOUDNESS_INTEGRATED | BASS_LOUDNESS_TRUEPEAK | BASS_LOUDNESS_AUTOFREE)
+	if meter == nil {
+		loudFlags |= BASS_LOUDNESS_RANGE
+	}
 	l, _, _ := e.pLoudStart.Call(uintptr(handle), loudFlags, uintptr(int64(20)))
 	e.loud = uint32(l)
 }
 
 func (e *AudioEngine) resetMetersLocked() {
+	e.analysisEpoch.Add(1)
 	e.peakLBits.Store(0)
 	e.peakRBits.Store(0)
 	e.rmsLBits.Store(0)
@@ -1123,6 +1222,7 @@ func (e *AudioEngine) resetMetersLocked() {
 	e.samplesSeen.Store(0)
 	e.stereoMu.Lock()
 	e.correlationWindow.reset()
+	e.correlationValid = false
 	e.correlationBits.Store(0)
 	e.stereoPoints = nil
 	e.stereoMu.Unlock()
@@ -1143,6 +1243,10 @@ func (e *AudioEngine) StereoSnapshot() ([]StereoPoint, float32) {
 }
 
 func (e *AudioEngine) StereoSnapshotInto(dst []StereoPoint) (int, float32, uint64) {
+	n, corr, seq, _ := e.scopeSnapshot(dst)
+	return n, corr, seq
+}
+func (e *AudioEngine) scopeSnapshot(dst []StereoPoint) (int, float32, uint64, bool) {
 	e.stereoMu.RLock()
 	n := len(e.stereoPoints)
 	if n > len(dst) {
@@ -1153,9 +1257,9 @@ func (e *AudioEngine) StereoSnapshotInto(dst []StereoPoint) (int, float32, uint6
 		copy(dst[:n], e.stereoPoints[start:])
 	}
 	corr := math.Float32frombits(e.correlationBits.Load())
-	sequence := e.stereoSequence
+	sequence, valid := e.stereoSequence, e.correlationValid
 	e.stereoMu.RUnlock()
-	return n, corr, sequence
+	return n, corr, sequence, valid
 }
 
 func (e *AudioEngine) publishLiveWaveEnvelope(minL, maxL, minR, maxR float32) {
@@ -1224,8 +1328,13 @@ func (e *AudioEngine) LiveWaveformEnvelopeSince(after uint64) (WavePoint, uint64
 func (e *AudioEngine) Loudness() (m, s, i, lra, tp float32, ok bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	m, s, i, lra, tp, ok, _ = e.loudnessLocked()
+	return
+}
+
+func (e *AudioEngine) loudnessLocked() (m, s, i, lra, tp float32, ok, validRange bool) {
 	if e.loud == 0 || e.pLoudGetLevel == nil {
-		return -120, -120, -120, 0, -120, false
+		return -120, -120, -120, 0, -120, false, false
 	}
 	get := func(mode uintptr) (float32, bool) {
 		var val float32
@@ -1236,12 +1345,24 @@ func (e *AudioEngine) Loudness() (m, s, i, lra, tp float32, ok bool) {
 		return val, true
 	}
 	var a, b, c, d, f bool
-	m, a = get(400 << 16)
-	s, b = get(3000 << 16)
-	i, c = get(BASS_LOUDNESS_INTEGRATED)
-	lra, f = get(BASS_LOUDNESS_RANGE)
+	meter := e.rangeMeter.Load()
+	if meter != nil && meter.surround != nil {
+		m, s, i = meter.surround.read()
+		a, b, c = true, true, true
+	} else {
+		m, a = get(400 << 16)
+		s, b = get(3000 << 16)
+		i, c = get(BASS_LOUDNESS_INTEGRATED)
+	}
+	if meter != nil {
+		var kept uint32
+		lra, kept = meter.reading()
+		f = kept >= 2
+	} else {
+		lra, f = get(BASS_LOUDNESS_RANGE)
+	}
 	if !f || lra < 0 || math.IsNaN(float64(lra)) || math.IsInf(float64(lra), 0) {
-		lra = 0
+		lra, f = 0, false
 	}
 	var linear float32
 	linear, d = get(BASS_LOUDNESS_TRUEPEAK)
@@ -1250,7 +1371,25 @@ func (e *AudioEngine) Loudness() (m, s, i, lra, tp float32, ok bool) {
 	} else {
 		tp = -120
 	}
-	return m, s, i, lra, tp, a || b || c || d || f
+	return m, s, i, lra, tp, a || b || c || d || f, f
+}
+
+// ASIO pushes PCM into a decoding stream. With the window minimized there
+// are no FFT reads to consume it and run its DSPs. Use the worker's idle FFT
+// buffer for bounded reads (up to 341 ms of 48 kHz stereo per wake).
+func (e *AudioEngine) consumeBackgroundInput() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.inputMode != INPUT_ASIO || e.inputHandle == 0 || !e.ready.Load() {
+		return
+	}
+	const capacityBytes = unsafe.Sizeof(e.fftBuffer)
+	for n := 0; n < 4; n++ {
+		got, _, _ := e.pChannelGetData.Call(uintptr(e.inputHandle), uintptr(unsafe.Pointer(&e.fftBuffer[0])), capacityBytes)
+		if got != capacityBytes {
+			break
+		}
+	}
 }
 
 func (e *AudioEngine) FFT(size int) []float32 {
@@ -1387,7 +1526,7 @@ func (e *AudioEngine) CurrentInputASIODevice() int {
 func (e *AudioEngine) InputDevices() []InputDevice {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.pRecordGetDeviceInfo == nil {
+	if !e.ready.Load() || e.pRecordGetDeviceInfo == nil {
 		return nil
 	}
 	var out []InputDevice
@@ -1432,6 +1571,7 @@ func (e *AudioEngine) stopInputLocked(restorePlayback bool) {
 			e.freeASIODriverLocked()
 		}
 	}
+	e.asioInputWatch = asioWatch{}
 	e.inputHandle = 0
 	e.inputMode = INPUT_NONE
 	e.inputDevice, e.inputASIODevice = -1, -1
@@ -1453,8 +1593,14 @@ func (e *AudioEngine) StopInput() {
 func (e *AudioEngine) StartSystemInput(index int) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.pRecordInit == nil || e.pRecordStart == nil {
+	if !e.ready.Load() || e.pRecordInit == nil || e.pRecordStart == nil {
 		return errors.New("Recording input unavailable.")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var info bassDeviceInfo
+	if ok, _, _ := e.pRecordGetDeviceInfo.Call(uintptr(index), uintptr(unsafe.Pointer(&info))); ok == 0 || info.Flags&BASS_DEVICE_ENABLED == 0 {
+		return errors.New("Input device unavailable.")
 	}
 	e.stopInputLocked(false)
 	restore := func() {
@@ -1464,8 +1610,9 @@ func (e *AudioEngine) StartSystemInput(index int) error {
 	}
 	r, _, _ := e.pRecordInit.Call(uintptr(index))
 	if r == 0 {
+		code := e.lastError()
 		restore()
-		return fmt.Errorf("Could not initialize input device (BASS error %d)", e.lastError())
+		return fmt.Errorf("Could not initialize input device (BASS error %d)", code)
 	}
 	try := [][2]uint32{{48000, 2}, {44100, 2}, {48000, 1}, {44100, 1}}
 	var handle uintptr
@@ -1477,25 +1624,34 @@ func (e *AudioEngine) StartSystemInput(index int) error {
 		}
 	}
 	if handle == 0 {
+		code := e.lastError()
 		e.pRecordFree.Call()
 		restore()
-		return fmt.Errorf("Could not start input monitoring (BASS error %d)", e.lastError())
+		return fmt.Errorf("Could not start input monitoring (BASS error %d)", code)
 	}
 	e.inputMode = INPUT_SYSTEM
 	e.inputDevice = index
 	e.inputHandle = uint32(handle)
 	e.inputActive.Store(true)
-	e.ensurePlaybackVolumeDSPLocked()
 	e.resetMetersLocked()
 	e.attachAnalysisLocked(e.inputHandle)
 	return nil
 }
 
-func (e *AudioEngine) StartASIOInput(index int) error {
+func (e *AudioEngine) StartASIOInput(index int) (err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.asioDLL == nil || e.pASIOChannelEnableBASS == nil || e.pStreamCreate == nil {
 		return errors.New("ASIO input unavailable.")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var deviceInfo bassASIODeviceInfo
+	if ok, _, _ := e.pASIOGetDeviceInfo.Call(uintptr(index), uintptr(unsafe.Pointer(&deviceInfo))); ok == 0 {
+		return errors.New("ASIO input unavailable.")
+	}
+	if e.outputMode == OUTPUT_ASIO && e.outputInterrupted {
+		return errOutputInterrupted
 	}
 	if e.outputMode == OUTPUT_ASIO && e.asioInitialized && e.asioDevice != index {
 		return errors.New("Use the same ASIO driver for simultaneous input and output.")
@@ -1538,6 +1694,30 @@ func (e *AudioEngine) StartASIOInput(index int) error {
 		restore()
 		return fmt.Errorf("Could not create ASIO input analysis stream (BASS error %d)", e.lastError())
 	}
+	// ALLOUTPUTS allows hot output changes, but an input may require a
+	// stopped driver. Preserve the output binding and pause state on restart.
+	restartOutput := e.outputMode == OUTPUT_ASIO && e.asioStarted
+	if restartOutput {
+		if stopped, _, _ := e.pASIOStop.Call(); stopped == 0 {
+			e.pStreamFree.Call(uintptr(handle))
+			restore()
+			return errors.New("Cannot reconfigure ASIO input while the driver is running.")
+		}
+		e.asioStarted = false
+		defer func() {
+			if !e.asioStarted {
+				started, _, _ := e.pASIOStart.Call(0, 0)
+				e.asioStarted = started != 0 || e.lastASIOError() == BASS_ERROR_ALREADY
+				e.outputInterrupted = !e.asioStarted
+				if e.outputInterrupted {
+					err = errors.Join(err, errOutputInterrupted)
+				}
+			}
+		}()
+	} else if e.outputMode == OUTPUT_ASIO && e.asioBound != 0 {
+		// Starting the shared clock must never start a stopped track.
+		e.resetASIOOutputLocked()
+	}
 	if e.pASIOChannelReset != nil {
 		e.pASIOChannelReset.Call(1, uintptr(^uint32(0)), BASS_ASIO_RESET_ENABLE|BASS_ASIO_RESET_JOIN)
 	}
@@ -1551,6 +1731,7 @@ func (e *AudioEngine) StartASIOInput(index int) error {
 		}
 	}
 	if r == 0 || handle == 0 {
+		code := e.lastASIOError()
 		if handle != 0 {
 			e.pStreamFree.Call(uintptr(handle))
 		}
@@ -1558,18 +1739,19 @@ func (e *AudioEngine) StartASIOInput(index int) error {
 			e.freeASIODriverLocked()
 		}
 		restore()
-		return fmt.Errorf("Could not connect ASIO input channels (BASSASIO error %d)", e.lastASIOError())
+		return fmt.Errorf("Could not connect ASIO input channels (BASSASIO error %d)", code)
 	}
 	if !e.asioStarted {
 		r, _, _ = e.pASIOStart.Call(0, 0)
 		if r == 0 && e.lastASIOError() != BASS_ERROR_ALREADY {
+			code := e.lastASIOError()
 			e.pASIOChannelReset.Call(1, uintptr(^uint32(0)), BASS_ASIO_RESET_ENABLE|BASS_ASIO_RESET_JOIN)
 			e.pStreamFree.Call(uintptr(handle))
 			if e.outputMode != OUTPUT_ASIO {
 				e.freeASIODriverLocked()
 			}
 			restore()
-			return fmt.Errorf("Could not start ASIO input (BASSASIO error %d)", e.lastASIOError())
+			return fmt.Errorf("Could not start ASIO input (BASSASIO error %d)", code)
 		}
 		e.asioStarted = true
 	}
@@ -1579,7 +1761,6 @@ func (e *AudioEngine) StartASIOInput(index int) error {
 	e.inputRate = 48000
 	e.inputChannels = chans
 	e.inputActive.Store(true)
-	e.ensurePlaybackVolumeDSPLocked()
 	e.resetMetersLocked()
 	e.attachAnalysisLocked(handle)
 	return nil
@@ -1588,6 +1769,9 @@ func (e *AudioEngine) StartASIOInput(index int) error {
 func (e *AudioEngine) Devices() []OutputDevice {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if !e.ready.Load() {
+		return nil
+	}
 	var out []OutputDevice
 	for i := 1; i < 64; i++ {
 		var di bassDeviceInfo
@@ -1685,26 +1869,6 @@ func (e *AudioEngine) CurrentASIODevice() int {
 	return e.asioDevice
 }
 
-func (e *AudioEngine) restoreStreamLocked(path string, loop bool, pos float64, play bool) error {
-	if path == "" {
-		return nil
-	}
-	if err := e.openStreamLocked(path, loop); err != nil {
-		return err
-	}
-	e.seekSecondsLocked(pos)
-	if play {
-		if e.outputMode == OUTPUT_ASIO {
-			return e.playASIOLocked()
-		}
-		r, _, _ := e.pChannelPlay.Call(uintptr(e.stream), 0)
-		if r == 0 {
-			return fmt.Errorf("Could not resume playback (BASS error %d)", e.lastError())
-		}
-	}
-	return nil
-}
-
 func (e *AudioEngine) ensureSystemDeviceLocked(index int) error {
 	if !e.initializedDevices[index] {
 		r, _, _ := e.pInit.Call(uintptr(index), 48000, 0, e.hwnd, 0)
@@ -1716,6 +1880,18 @@ func (e *AudioEngine) ensureSystemDeviceLocked(index int) error {
 	if r, _, _ := e.pSetDevice.Call(uintptr(index)); r == 0 {
 		return fmt.Errorf("Could not select output device (BASS error %d)", e.lastError())
 	}
+	if state, _, _ := e.pIsStarted.Call(); state == 0 || (e.outputInterrupted && e.outputMode == OUTPUT_SYSTEM && index == e.selectedDevice) {
+		ok, _, _ := e.pStart.Call()
+		// Rapid device pause/start cycles can transiently return BASS_ERROR_UNKNOWN.
+		// Retry once on this thread and the explicitly selected endpoint only.
+		if ok == 0 && e.lastError() == -1 {
+			time.Sleep(15 * time.Millisecond)
+			ok, _, _ = e.pStart.Call()
+		}
+		if ok == 0 {
+			return fmt.Errorf("Cannot restart output (BASS error %d). Choose OUT to retry.", e.lastError())
+		}
+	}
 	if r, _, _ := e.pSetConfig.Call(BASS_CONFIG_DEV_NONSTOP, 1); r == 0 {
 		return fmt.Errorf("Could not keep the output active (BASS error %d)", e.lastError())
 	}
@@ -1725,122 +1901,96 @@ func (e *AudioEngine) ensureSystemDeviceLocked(index int) error {
 func (e *AudioEngine) SwitchDevice(index int) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.inputMode == INPUT_ASIO && e.outputMode == OUTPUT_ASIO {
-		e.stopInputLocked(false)
+	if !e.ready.Load() || index < 0 {
+		return errors.New("Output device unavailable.")
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	oldDevice := e.selectedDevice
 	if err := e.ensureSystemDeviceLocked(index); err != nil {
+		e.pSetDevice.Call(uintptr(oldDevice))
 		return err
 	}
 	if e.outputMode == OUTPUT_SYSTEM {
-		if e.stream != 0 {
+		if e.stream != 0 && index != oldDevice {
 			r, _, _ := e.pChannelSetDevice.Call(uintptr(e.stream), uintptr(index))
 			if r == 0 {
-				return fmt.Errorf("Could not switch output device (BASS error %d)", e.lastError())
+				code := e.lastError()
+				e.pSetDevice.Call(uintptr(oldDevice))
+				return fmt.Errorf("Could not switch output device (BASS error %d)", code)
 			}
 		}
 		e.selectedDevice = index
-		e.pSetDevice.Call(uintptr(index))
+		e.outputInterrupted = false
 		return nil
 	}
 
-	path, loop, pos, wasPlaying := e.currentFile, e.currentLoop, e.positionSecondsLocked(), e.isPlayingLocked()
-	e.freeStreamLocked()
-	e.freeASIODriverLocked()
-	e.outputMode = OUTPUT_SYSTEM
-	e.selectedDevice = index
-	e.pSetDevice.Call(uintptr(index))
-	if err := e.restoreStreamLocked(path, loop, pos, wasPlaying); err != nil {
-		return err
-	}
-	return nil
+	return e.changeBackendLocked(OUTPUT_SYSTEM, index)
 }
 
 func (e *AudioEngine) SwitchASIODevice(index int) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.inputMode == INPUT_ASIO && e.inputASIODevice != index {
-		e.stopInputLocked(false)
+	if !e.ready.Load() || index < 0 {
+		return errors.New("Output device unavailable.")
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if e.asioDLL == nil {
 		return errors.New("ASIO unavailable. Reinstall the audio runtime.")
 	}
-	if e.outputMode == OUTPUT_ASIO && e.asioInitialized && e.asioDevice == index {
-		return nil
+	var info bassASIODeviceInfo
+	if ok, _, _ := e.pASIOGetDeviceInfo.Call(uintptr(index), uintptr(unsafe.Pointer(&info))); ok == 0 {
+		return errors.New("ASIO device unavailable.")
 	}
-
-	path, loop, pos, wasPlaying := e.currentFile, e.currentLoop, e.positionSecondsLocked(), e.isPlayingLocked()
-	oldMode, oldASIO := e.outputMode, e.asioDevice
-
-	if oldMode == OUTPUT_SYSTEM {
-		// Validate/open the driver before interrupting the current Windows output.
-		if err := e.initASIODriverLocked(index); err != nil {
-			return err
+	if e.outputMode == OUTPUT_ASIO {
+		if e.asioInitialized && e.asioDevice == index && !e.outputInterrupted {
+			return nil
 		}
-		e.freeStreamLocked()
-		e.outputMode = OUTPUT_ASIO
-		if err := e.restoreStreamLocked(path, loop, pos, wasPlaying); err != nil {
-			e.freeStreamLocked()
-			e.freeASIODriverLocked()
-			e.outputMode = OUTPUT_SYSTEM
-			e.pSetDevice.Call(uintptr(e.selectedDevice))
-			_ = e.restoreStreamLocked(path, loop, pos, wasPlaying)
-			return err
-		}
-		return nil
+		return e.rebindASIOLocked(index)
 	}
-
-	// ASIO -> ASIO requires releasing the current driver before opening another.
-	e.freeStreamLocked()
-	e.freeASIODriverLocked()
+	if e.channels > 2 {
+		return errors.New("ASIO requires a mono or stereo file.")
+	}
+	if e.inputMode == INPUT_ASIO && e.inputASIODevice != index {
+		e.stopInputLocked(true)
+	}
 	if err := e.initASIODriverLocked(index); err != nil {
-		// Best-effort rollback to the previous ASIO driver and transport.
-		if oldASIO >= 0 && e.initASIODriverLocked(oldASIO) == nil {
-			e.outputMode = OUTPUT_ASIO
-			_ = e.restoreStreamLocked(path, loop, pos, wasPlaying)
-		} else {
-			e.outputMode = OUTPUT_SYSTEM
-			e.pSetDevice.Call(uintptr(e.selectedDevice))
-			_ = e.restoreStreamLocked(path, loop, pos, wasPlaying)
-		}
 		return err
 	}
-	e.outputMode = OUTPUT_ASIO
-	if err := e.restoreStreamLocked(path, loop, pos, wasPlaying); err != nil {
-		return err
-	}
-	return nil
+	return e.changeBackendLocked(OUTPUT_ASIO, e.selectedDevice)
 }
 
 func (e *AudioEngine) ASIOControlPanel() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.inputMode == INPUT_ASIO {
-		e.stopInputLocked(false)
-	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if e.outputMode != OUTPUT_ASIO || !e.asioInitialized || e.pASIOControlPanel == nil {
 		return errors.New("Select an ASIO device first.")
 	}
-	path, loop, pos, wasPlaying := e.currentFile, e.currentLoop, e.positionSecondsLocked(), e.isPlayingLocked()
-	device := e.asioDevice
-	r, _, _ := e.pASIOControlPanel.Call()
-	if r == 0 {
+	if e.inputMode == INPUT_ASIO {
+		e.stopInputLocked(true)
+	}
+	if r, _, _ := e.pASIOControlPanel.Call(); r == 0 {
 		return fmt.Errorf("Could not open ASIO control panel (BASSASIO error %d)", e.lastASIOError())
 	}
-	// Drivers commonly apply buffer/rate changes after reinitialization. Reopen
-	// the selected driver and restore the transport when the panel closes.
-	e.freeStreamLocked()
-	e.freeASIODriverLocked()
-	if err := e.initASIODriverLocked(device); err != nil {
-		e.outputMode = OUTPUT_SYSTEM
-		e.pSetDevice.Call(uintptr(e.selectedDevice))
-		_ = e.restoreStreamLocked(path, loop, pos, wasPlaying)
-		return fmt.Errorf("ASIO settings changed but reinitialization failed: %w", err)
-	}
-	e.outputMode = OUTPUT_ASIO
-	return e.restoreStreamLocked(path, loop, pos, wasPlaying)
+	return e.rebindASIOLocked(e.asioDevice)
 }
 
 func (e *AudioEngine) GenerateTrackVisuals(path string, bins int, progress func(float64)) (WaveformData, SpectrogramData, error) {
+	return e.decodeVisuals(path, bins, progress, nil)
+}
+
+func (e *AudioEngine) decodeVisuals(path string, bins int, progress func(float64), stale func() bool) (WaveformData, SpectrogramData, error) {
+	// Keep native code and the stream alive through the last StreamFree.
+	e.probeMu.RLock()
+	defer e.probeMu.RUnlock()
+	if !e.ready.Load() || e.closing.Load() || stale != nil && stale() {
+		return WaveformData{}, SpectrogramData{}, errors.New("Audio decoding canceled.")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	e.mu.Lock()
 	device := e.selectedDevice
 	e.mu.Unlock()
@@ -1881,6 +2031,9 @@ func (e *AudioEngine) GenerateTrackVisuals(path string, bins int, progress func(
 	spectrum := newWaveformSpectrumAnalyzer(float64(info.Freq), chans, totalFrames, bins)
 	var framesSeen uint64
 	for {
+		if e.closing.Load() || stale != nil && stale() {
+			return WaveformData{}, SpectrogramData{}, errors.New("Audio decoding canceled.")
+		}
 		got, _, _ := e.pChannelGetData.Call(uintptr(stream), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)*4))
 		if uint32(got) == 0xffffffff || got == 0 {
 			break
@@ -1958,6 +2111,7 @@ func volumeDSPProc(hDSP, channel, buffer, length, user uintptr) uintptr {
 	if e == nil || buffer == 0 || length == 0 {
 		return 0
 	}
+	e.outputBlocks.Add(1)
 	vol := math.Float32frombits(e.volumeBits.Load())
 	samples := unsafe.Slice((*float32)(unsafe.Pointer(buffer)), int(length)/4)
 	for i := range samples {
@@ -1990,13 +2144,14 @@ func audioDSPProc(hDSP, channel, buffer, length, user uintptr) uintptr {
 	}
 	n := int(length) / 4
 	samples := unsafe.Slice((*float32)(unsafe.Pointer(buffer)), n)
+	if m := e.rangeMeter.Load(); m != nil {
+		m.push(samples)
+	}
 	chans := int(e.analysisChans.Load())
 	if chans < 1 {
 		chans = 1
 	}
-	vol := math.Float32frombits(e.volumeBits.Load())
 	liveInput := e.inputActive.Load()
-	applyVolume := !liveInput
 	var pL, pR float32
 	minL, maxL := float32(1), float32(-1)
 	minR, maxR := float32(1), float32(-1)
@@ -2054,9 +2209,6 @@ func audioDSPProc(hDSP, channel, buffer, length, user uintptr) uintptr {
 			if sampleOver(raw) {
 				clips++
 			}
-			if applyVolume {
-				samples[base+c] = raw * vol
-			}
 		}
 	}
 	atomicMaxFloat(&e.peakLBits, pL)
@@ -2078,6 +2230,7 @@ func audioDSPProc(hDSP, channel, buffer, length, user uintptr) uintptr {
 			if !valid {
 				corr = 0
 			}
+			e.correlationValid = valid
 			e.correlationBits.Store(math.Float32bits(corr))
 		}
 		if collectedCount > 0 {

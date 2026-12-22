@@ -415,8 +415,17 @@ func (s *liveSpectrogramState) appendFFT(fft []float32, rate uint32, at float64)
 	if s.frozen {
 		return
 	}
+	var column [spectrogramBandCount]uint8
+	spectrogramColumnFromFFT(column[:], fft, rate)
+	s.appendColumn(&column, at)
+}
+
+func (s *liveSpectrogramState) appendColumn(column *[spectrogramBandCount]uint8, at float64) {
+	if s.frozen {
+		return
+	}
 	base := s.write * spectrogramBandCount
-	spectrogramColumnFromFFT(s.values[base:base+spectrogramBandCount], fft, rate)
+	copy(s.values[base:base+spectrogramBandCount], column[:])
 	s.times[s.write] = at
 	s.write = (s.write + 1) % liveSpectrogramMaxColumns
 	if s.count < liveSpectrogramMaxColumns {

@@ -17,9 +17,8 @@ import (
 // IDropSource, and a call to DoDragDrop. Every drop target (Explorer, media
 // players, DAWs) understands that data object.
 //
-// Only one drag can exist at a time and it always runs on the UI thread, so the
-// payload and the COM identities live in package level variables instead of
-// per-object state.
+// Source feedback is stateless. A data object has its own immutable payload:
+// a DAW may still hold a COM reference while the user starts the next drag.
 
 const (
 	hrSOK                        = 0x00000000
@@ -30,7 +29,6 @@ const (
 	hrEOutOfMemory               = 0x8007000E
 	hrDVEFormatEtc               = 0x80040064
 	hrOleEAdviseNotSupported     = 0x80040003
-	hrOleEChangedMode            = 0x80010106
 	hrDragDropSDrop              = 0x00040100
 	hrDragDropSCancel            = 0x00040101
 	hrDragDropSUseDefaultCursors = 0x00040102
@@ -126,7 +124,7 @@ type formatEnumerator struct {
 }
 
 var (
-	dropDataObject   comObject
+	dataCallbacks    []uintptr
 	dropSourceObject comObject
 
 	enumFormatCallbacks []uintptr
@@ -138,11 +136,41 @@ var (
 	// keeps a live enumerator from being collected.
 	formatEnumLive = map[*formatEnumerator]struct{}{}
 
-	// dragDropBlob is the CF_HDROP payload the data object renders on demand.
-	// A target may keep the data object around past the drop, so the blob is
-	// only replaced by the next drag rather than cleared.
-	dragDropBlob []byte
+	dataMu   sync.Mutex
+	liveData = map[*fileDataObject]struct{}{}
 )
+
+type fileDataObject struct {
+	comObject
+	blob []byte
+	refs int
+}
+
+func newFileDataObject(blob []byte) *fileDataObject {
+	o := &fileDataObject{blob: blob, refs: 1}
+	o.installShared(dataCallbacks)
+	dataMu.Lock()
+	liveData[o] = struct{}{}
+	dataMu.Unlock()
+	return o
+}
+func dataAddRef(this uintptr) uintptr {
+	o := (*fileDataObject)(unsafe.Pointer(this))
+	dataMu.Lock()
+	defer dataMu.Unlock()
+	o.refs++
+	return uintptr(o.refs)
+}
+func dataRelease(this uintptr) uintptr {
+	o := (*fileDataObject)(unsafe.Pointer(this))
+	dataMu.Lock()
+	defer dataMu.Unlock()
+	o.refs--
+	if o.refs == 0 {
+		delete(liveData, o)
+	}
+	return uintptr(o.refs)
+}
 
 func newFormatEnumerator(cursor int) *formatEnumerator {
 	e := &formatEnumerator{cursor: cursor, refs: 1}
@@ -161,10 +189,11 @@ func enumFormatFromThis(this uintptr) *formatEnumerator {
 }
 
 func init() {
-	dropDataObject.install(
+	var dataTable comObject
+	dataTable.install(
 		dataObjectQueryInterface,
-		comAddRef,
-		comRelease,
+		dataAddRef,
+		dataRelease,
 		dataObjectGetData,
 		dataObjectGetDataHere,
 		dataObjectQueryGetData,
@@ -175,6 +204,7 @@ func init() {
 		dataObjectDUnadvise,
 		dataObjectEnumDAdvise,
 	)
+	dataCallbacks = dataTable.callbacks
 	dropSourceObject.install(
 		dropSourceQueryInterface,
 		comAddRef,
@@ -217,6 +247,7 @@ func dataObjectQueryInterface(this, riid, ppv uintptr) uintptr {
 	}
 	*(*uintptr)(unsafe.Pointer(ppv)) = 0
 	if iidIUnknown.equals(riid) || iidIDataObject.equals(riid) {
+		dataAddRef(this)
 		*(*uintptr)(unsafe.Pointer(ppv)) = this
 		return hrSOK
 	}
@@ -233,7 +264,7 @@ func dataObjectGetData(this, pformatetc, pmedium uintptr) uintptr {
 	if !hdropFormatSupported((*formatEtc)(unsafe.Pointer(pformatetc))) {
 		return hrDVEFormatEtc
 	}
-	handle := buildHDROPHandle(dragDropBlob)
+	handle := buildHDROPHandle((*fileDataObject)(unsafe.Pointer(this)).blob)
 	if handle == 0 {
 		return hrEOutOfMemory
 	}
@@ -460,10 +491,9 @@ func buildHDROPHandle(data []byte) uintptr {
 func oleInitialize() bool {
 	r, _, _ := procOleInitialize.Call(0)
 	hr := int32(uint32(r))
-	// S_FALSE means the apartment was already initialized, RPC_E_CHANGED_MODE
-	// means someone initialized it with a different model; both still allow a
-	// drag source to run.
-	return hr == 0 || hr == 1 || uint32(hr) == hrOleEChangedMode
+	// Both successes require a matching OleUninitialize. A thread already
+	// in an incompatible apartment cannot start OLE drag and drop.
+	return hr == 0 || hr == 1
 }
 
 // doDragDropFiles hands the paths to the shell drag loop. It blocks until the
@@ -473,15 +503,16 @@ func doDragDropFiles(paths []string) uint32 {
 	if len(blob) == 0 {
 		return DROPEFFECT_NONE
 	}
-	dragDropBlob = blob
+	data := newFileDataObject(blob)
+	defer dataRelease(data.ptr())
 	effect := uint32(DROPEFFECT_NONE)
 	hr, _, _ := procDoDragDrop.Call(
-		dropDataObject.ptr(),
+		data.ptr(),
 		dropSourceObject.ptr(),
 		uintptr(DROPEFFECT_COPY),
 		uintptr(unsafe.Pointer(&effect)),
 	)
-	if int32(uint32(hr)) < 0 {
+	if uint32(hr) != hrDragDropSDrop {
 		return DROPEFFECT_NONE
 	}
 	return effect
@@ -494,6 +525,10 @@ func copyFilesToClipboard(hwnd uintptr, paths []string) error {
 	if len(data) == 0 {
 		return errors.New("No files to copy.")
 	}
+	return copyClipboardData(hwnd, CF_HDROP, data)
+}
+
+func copyClipboardData(hwnd, format uintptr, data []byte) error {
 	for attempt := 0; attempt < 3; attempt++ {
 		opened, _, _ := procOpenClipboard.Call(hwnd)
 		if opened == 0 {
@@ -506,7 +541,7 @@ func copyFilesToClipboard(hwnd uintptr, paths []string) error {
 			procCloseClipboard.Call()
 			return errors.New("Could not allocate clipboard data.")
 		}
-		if stored, _, _ := procSetClipboardData.Call(CF_HDROP, handle); stored == 0 {
+		if stored, _, _ := procSetClipboardData.Call(format, handle); stored == 0 {
 			procCloseClipboard.Call()
 			procGlobalFree.Call(handle)
 			return errors.New("The clipboard is in use by another program.")

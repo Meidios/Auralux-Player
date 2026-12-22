@@ -16,9 +16,9 @@ func TestSpectrumGridCacheMatchesDirectComputation(t *testing.T) {
 	h := rectH(inner)
 	denom := float64(bands - 1)
 	for i := 0; i < bands; i++ {
-		wantX := inner.Left + int32((float64(i)/denom)*float64(w-1))
+		wantX := float32(inner.Left) + float32((float64(i)/denom)*float64(w-1))
 		if g.curveX[i] != wantX {
-			t.Fatalf("curveX[%d] = %d, want %d", i, g.curveX[i], wantX)
+			t.Fatalf("curveX[%d] = %g, want %g", i, g.curveX[i], wantX)
 		}
 		wantF := 20 * math.Pow(10, 3*float64(i)/denom)
 		if math.Abs(g.freqHz[i]-wantF) > 1e-9*wantF {

@@ -6,12 +6,14 @@ AppId={{BC7A82B5-8CB5-412E-B42C-A695FAC09F35}
 AppName=Auralux Player
 AppVersion={#AppVersion}
 AppPublisher=Meidios
-AppPublisherURL=https://github.com/Meidios/Auralux-Player
+AppPublisherURL=https://www.meidios.cc/
 AppUpdatesURL=https://github.com/Meidios/Auralux-Player/releases
-DefaultDirName={localappdata}\Programs\Auralux Player
+DefaultDirName={commonpf64}\Auralux Player
+DisableDirPage=no
+DisableFinishedPage=no
 DefaultGroupName=Auralux Player
 DisableProgramGroupPage=yes
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
@@ -45,8 +47,16 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm
 Source: "{#Payload}\AuraluxPlayer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"
+Source: "..\assets\ui\*-license.txt"; DestDir: "{app}\assets\ui"
 Source: "..\assets\AuraluxAudio.ico"; DestDir: "{app}\assets"
 Source: "..\support\*.ps1"; DestDir: "{app}\support"; Flags: ignoreversion
+#ifdef LocalRuntimeDir
+Source: "{#LocalRuntimeDir}\bass.dll"; DestDir: "{app}\runtime"; Flags: onlyifdoesntexist
+Source: "{#LocalRuntimeDir}\bassflac.dll"; DestDir: "{app}\runtime"; Flags: onlyifdoesntexist
+Source: "{#LocalRuntimeDir}\bassopus.dll"; DestDir: "{app}\runtime"; Flags: onlyifdoesntexist
+Source: "{#LocalRuntimeDir}\bassloud.dll"; DestDir: "{app}\runtime"; Flags: onlyifdoesntexist
+Source: "{#LocalRuntimeDir}\bassasio.dll"; DestDir: "{app}\runtime"; Flags: onlyifdoesntexist
+#endif
 [Icons]
 Name: "{autoprograms}\Auralux Player"; Filename: "{app}\AuraluxPlayer.exe"
 Name: "{autodesktop}\Auralux Player"; Filename: "{app}\AuraluxPlayer.exe"; Tasks: desktopicon
@@ -55,16 +65,16 @@ Name: "{autodesktop}\Auralux Player"; Filename: "{app}\AuraluxPlayer.exe"; Tasks
 #define ProgId "Meidios.AuraluxPlayer.Audio"
 #define RegisteredApp "Meidios.AuraluxPlayer"
 #define CapKey "Software\Meidios\AuraluxPlayer\Capabilities"
-Root: HKCU; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueData: "Auralux Audio"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueData: """{app}\assets\AuraluxAudio.ico"",0"
-Root: HKCU; Subkey: "Software\Classes\{#ProgId}\shell\open\command"; ValueType: string; ValueData: """{app}\AuraluxPlayer.exe"" ""%1"""
-Root: HKCU; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Auralux Player"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Auralux Player"
-Root: HKCU; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\AuraluxPlayer.exe"",0"
-Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#RegisteredApp}"; ValueData: "{#CapKey}"; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueData: "Auralux Audio"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueData: """{app}\assets\AuraluxAudio.ico"",0"
+Root: HKLM; Subkey: "Software\Classes\{#ProgId}\shell\open\command"; ValueType: string; ValueData: """{app}\AuraluxPlayer.exe"" ""%1"""
+Root: HKLM; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Auralux Player"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Auralux Player"
+Root: HKLM; Subkey: "{#CapKey}"; ValueType: string; ValueName: "ApplicationIcon"; ValueData: """{app}\AuraluxPlayer.exe"",0"
+Root: HKLM; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "{#RegisteredApp}"; ValueData: "{#CapKey}"; Flags: uninsdeletevalue
 #sub RegisterAudioExt
-Root: HKCU; Subkey: "{#CapKey}\FileAssociations"; ValueType: string; ValueName: ".{#Ext}"; ValueData: "{#ProgId}"
-Root: HKCU; Subkey: "Software\Classes\.{#Ext}\OpenWithProgids"; ValueType: string; ValueName: "{#ProgId}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "{#CapKey}\FileAssociations"; ValueType: string; ValueName: ".{#Ext}"; ValueData: "{#ProgId}"
+Root: HKLM; Subkey: "Software\Classes\.{#Ext}\OpenWithProgids"; ValueType: string; ValueName: "{#ProgId}"; ValueData: ""; Flags: uninsdeletevalue
 #endsub
 #define public Ext "wav"
 #emit RegisterAudioExt
@@ -100,7 +110,7 @@ Root: HKCU; Subkey: "Software\Classes\.{#Ext}\OpenWithProgids"; ValueType: strin
 #emit RegisterAudioExt
 #undef Ext
 [Run]
-Filename: "{app}\AuraluxPlayer.exe"; Description: "{cm:LaunchProgram,Auralux Player}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\AuraluxPlayer.exe"; Description: "{cm:LaunchProgram,Auralux Player}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{code:DefaultsURI}"; Description: "{code:DefaultsLabel}"; Flags: shellexec nowait postinstall unchecked skipifsilent
 [Code]
 var OldVersion: String;
@@ -113,7 +123,7 @@ begin
   RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\Windows NT\CurrentVersion', 'UBR', UBR);
   if (V.Build >= 22631) or ((V.Build = 22621) and (UBR >= 1555)) or
     ((V.Build = 22000) and (UBR >= 1817)) then
-    Result := Result + '?registeredAppUser={#RegisteredApp}';
+    Result := Result + '?registeredAppMachine={#RegisteredApp}';
 end;
 function DefaultsLabel(Param: String): String;
 begin

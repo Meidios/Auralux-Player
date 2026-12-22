@@ -16,19 +16,19 @@ const (
 )
 
 type nameDialogState struct {
-	hwnd         uintptr
-	edit         uintptr
-	result       string
-	errorMessage string
-	done         bool
-	accepted     bool
-	dpi          uint32
-	hoverButton  int
-	editBrush    uintptr
-	fontBody     uintptr
-	fontSmall    uintptr
-	fontButton   uintptr
-	validate     func(string) string
+	hwnd             uintptr
+	edit             uintptr
+	confirm, dismiss uintptr
+	result           string
+	errorMessage     string
+	done             bool
+	accepted         bool
+	dpi              uint32
+	editBrush        uintptr
+	fontBody         uintptr
+	fontSmall        uintptr
+	fontButton       uintptr
+	validate         func(string) string
 }
 
 var (
@@ -99,10 +99,6 @@ func cancelNameDialog(state *nameDialogState) {
 	procDestroyWindow.Call(state.hwnd)
 }
 
-func drawNameDialogButton(dc uintptr, state *nameDialogState, r RECT, label string, kind int, primary bool) {
-	drawDialogButton(dc, r, label, state.fontButton, state.dpi, state.hoverButton == kind, false, primary, false)
-}
-
 func paintNameDialog(hwnd uintptr, state *nameDialogState) {
 	var ps PAINTSTRUCT
 	dc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
@@ -116,8 +112,12 @@ func paintNameDialog(hwnd uintptr, state *nameDialogState) {
 	dpi := state.dpi
 	text(dc, tr("Playlist 名称"), makeRect(scaleDPI(20, dpi), scaleDPI(17, dpi), scaleDPI(380, dpi), scaleDPI(22, dpi)), state.fontBody, cMuted, DT_LEFT|DT_VCENTER|DT_SINGLELINE)
 	input := nameDialogInputRect(dpi)
-	fillRound(dc, input, scaleDPI(6, dpi), cSurfaceDeep)
-	strokeRound(dc, input, scaleDPI(6, dpi), cAccent2, 1)
+	fillRound(dc, input, scaleDPI(6, dpi), cCard)
+	edge := cBorder
+	if focus, _, _ := getFocusWindow.Call(); focus == state.edit {
+		edge = cText
+	}
+	strokeRound(dc, input, scaleDPI(6, dpi), edge, 1)
 	message := tr("最长 64 个字符，名称不可重复")
 	messageColor := cFaint
 	if state.errorMessage != "" {
@@ -125,9 +125,6 @@ func paintNameDialog(hwnd uintptr, state *nameDialogState) {
 		messageColor = cDanger
 	}
 	text(dc, message, makeRect(scaleDPI(22, dpi), scaleDPI(87, dpi), scaleDPI(376, dpi), scaleDPI(20, dpi)), state.fontSmall, messageColor, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS)
-	ok, cancel := nameDialogButtonRects(dpi)
-	drawNameDialogButton(dc, state, ok, tr("确定"), 1, true)
-	drawNameDialogButton(dc, state, cancel, tr("取消"), 2, false)
 }
 
 func nameDialogWndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr {
@@ -143,34 +140,24 @@ func nameDialogWndProc(hwnd uintptr, msg uint32, wparam, lparam uintptr) uintptr
 	case WM_CTLCOLOREDIT:
 		if state != nil {
 			procSetTextColor.Call(wparam, uintptr(cText))
-			procSetBkColor.Call(wparam, uintptr(cSurfaceDeep))
+			procSetBkColor.Call(wparam, uintptr(cCard))
 			return state.editBrush
 		}
-	case WM_MOUSEMOVE:
-		if state != nil {
-			x, y := loword(lparam), hiword(lparam)
-			ok, cancel := nameDialogButtonRects(state.dpi)
-			hover := 0
-			if pointInRect(x, y, ok) {
-				hover = 1
-			} else if pointInRect(x, y, cancel) {
-				hover = 2
-			}
-			if hover != state.hoverButton {
-				state.hoverButton = hover
-				invalidate(hwnd)
-			}
-			return 0
+	case 0x2b: // WM_DRAWITEM
+		if state != nil && ownerButton(lparam, state.dpi) {
+			return 1
 		}
-	case WM_LBUTTONDOWN:
-		if state != nil {
-			x, y := loword(lparam), hiword(lparam)
-			ok, cancel := nameDialogButtonRects(state.dpi)
-			if pointInRect(x, y, ok) {
+	case WM_COMMAND:
+		// The edit sends EN_SETFOCUS / EN_KILLFOCUS to its parent.
+		if state != nil && lparam == state.edit && (wparam>>16 == 0x100 || wparam>>16 == 0x200) {
+			invalidate(hwnd)
+		}
+		if state != nil && wparam>>16 == 0 {
+			switch wparam & 0xffff {
+			case IDOK:
 				submitNameDialog(state)
 				return 0
-			}
-			if pointInRect(x, y, cancel) {
+			case IDCANCEL:
 				cancelNameDialog(state)
 				return 0
 			}
@@ -202,9 +189,9 @@ func destroyNameDialogResources(state *nameDialogState) {
 	}
 }
 
-func promptPlaylistName(app *App, title, initial string, validate func(string) string) (string, bool) {
+func newNameDialog(app *App, title, initial string, validate func(string) string) *nameDialogState {
 	if app == nil || app.hwnd == 0 || !registerNameDialogClass() {
-		return "", false
+		return nil
 	}
 	dpi := app.currentDPI()
 	w, h := scaleDPI(420, dpi), scaleDPI(190, dpi)
@@ -215,9 +202,9 @@ func promptPlaylistName(app *App, title, initial string, validate func(string) s
 	state := &nameDialogState{
 		dpi:        dpi,
 		validate:   validate,
-		editBrush:  newBrush(cSurfaceDeep),
+		editBrush:  newBrush(cCard),
 		fontBody:   createFont(scaleDPI(14, dpi), FW_NORMAL),
-		fontSmall:  createFont(scaleDPI(11, dpi), FW_NORMAL),
+		fontSmall:  createFont(scaleDPI(12, dpi), FW_NORMAL),
 		fontButton: createFont(scaleDPI(13, dpi), FW_SEMIBOLD),
 	}
 	currentNameDialog = state
@@ -225,16 +212,21 @@ func promptPlaylistName(app *App, title, initial string, validate func(string) s
 		WS_EX_DLGMODALFRAME,
 		uintptr(unsafe.Pointer(utf16Ptr(nameDialogClass))),
 		uintptr(unsafe.Pointer(utf16Ptr(title))),
-		WS_CAPTION|WS_SYSMENU,
+		WS_CAPTION|WS_SYSMENU|0x02000000, // WS_CLIPCHILDREN
 		uintptr(x), uintptr(y), uintptr(w), uintptr(h),
 		app.hwnd, 0, getModuleHandle(), 0,
 	)
 	if hwnd == 0 {
 		currentNameDialog = nil
 		destroyNameDialogResources(state)
-		return "", false
+		return nil
 	}
 	state.hwnd = hwnd
+	var client RECT
+	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
+	w += scaleDPI(420, dpi) - rectW(client)
+	h += scaleDPI(166, dpi) - rectH(client)
+	procSetWindowPos.Call(hwnd, 0, uintptr(owner.Left+(rectW(owner)-w)/2), uintptr(owner.Top+(rectH(owner)-h)/2), uintptr(w), uintptr(h), SWP_NOZORDER|SWP_NOACTIVATE)
 	setWindowThemeMode(hwnd, app.themeMode == 0)
 
 	input := nameDialogInputRect(dpi)
@@ -243,14 +235,34 @@ func promptPlaylistName(app *App, title, initial string, validate func(string) s
 		WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL, 0,
 		input.Left+scaleDPI(8, dpi), input.Top+scaleDPI(6, dpi), rectW(input)-scaleDPI(16, dpi), rectH(input)-scaleDPI(12, dpi), nameEditID,
 	)
-	if state.edit == 0 {
+	ok, cancel := nameDialogButtonRects(dpi)
+	add := func(r RECT, label string, id uintptr) uintptr {
+		b := createDialogControl(hwnd, "BUTTON", label, WS_CHILD|WS_VISIBLE|WS_TABSTOP|0xb, 0, r.Left, r.Top, rectW(r), rectH(r), id)
+		if b != 0 {
+			procSendMessageW.Call(b, WM_SETFONT, state.fontButton, 1)
+			subclassButton.Call(b, buttonCallback, 1, 0)
+		}
+		return b
+	}
+	state.confirm = add(ok, tr("确定"), IDOK)
+	state.dismiss = add(cancel, tr("取消"), IDCANCEL)
+	if state.edit == 0 || state.confirm == 0 || state.dismiss == 0 {
 		procDestroyWindow.Call(hwnd)
 		currentNameDialog = nil
 		destroyNameDialogResources(state)
-		return "", false
+		return nil
 	}
 	procSendMessageW.Call(state.edit, WM_SETFONT, state.fontBody, 1)
 
+	return state
+}
+
+func promptPlaylistName(app *App, title, initial string, validate func(string) string) (string, bool) {
+	state := newNameDialog(app, title, initial, validate)
+	if state == nil {
+		return "", false
+	}
+	hwnd := state.hwnd
 	procEnableWindow.Call(app.hwnd, 0)
 	procShowWindow.Call(hwnd, SW_SHOW)
 	procUpdateWindow.Call(hwnd)
@@ -266,19 +278,24 @@ func promptPlaylistName(app *App, title, initial string, validate func(string) s
 			quitRequested = r == 0
 			break
 		}
-		if msg.Message == WM_KEYDOWN {
-			switch uint32(msg.WParam) {
-			case VK_RETURN:
-				submitNameDialog(state)
-				continue
-			case VK_ESCAPE:
-				cancelNameDialog(state)
+		if msg.Hwnd == hwnd || msg.Hwnd == state.edit || msg.Hwnd == state.confirm || msg.Hwnd == state.dismiss {
+			if msg.Message == WM_KEYDOWN {
+				switch msg.WParam {
+				case VK_ESCAPE:
+					cancelNameDialog(state)
+					continue
+				case VK_RETURN:
+					if msg.Hwnd == state.dismiss {
+						cancelNameDialog(state)
+					} else {
+						submitNameDialog(state)
+					}
+					continue
+				}
+			}
+			if handled, _, _ := procIsDialogMessageW.Call(hwnd, uintptr(unsafe.Pointer(&msg))); handled != 0 {
 				continue
 			}
-		}
-		if msg.Message == WM_MOUSEMOVE && msg.Hwnd != hwnd && state.hoverButton != 0 {
-			state.hoverButton = 0
-			invalidate(hwnd)
 		}
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))

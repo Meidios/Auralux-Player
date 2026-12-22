@@ -43,17 +43,21 @@ func TestStereoPaletteChangesOnlyRGB(t *testing.T) {
 	}
 }
 
-func TestStereoPaletteButtonFitsHeader(t *testing.T) {
+func TestStereoControlsFitHeaderAndFooter(t *testing.T) {
 	for _, w := range []int32{800, 960, 1024, 1200, 1600} {
 		for _, right := range []int32{360, 410, 620} {
 			a := App{rightWidth: right}
 			l := a.calculateLayout(makeRect(0, 0, w, 800))
-			end := l.Stereo.Left
-			for _, r := range []RECT{l.StereoColorBtn, l.StereoNormalizeBtn, l.StereoStyleBtn, l.StereoModeBtn} {
-				if r.Left < end || r.Right > l.Stereo.Right || rectW(r) < 30 {
-					t.Fatalf("window %d, right %d: button %+v outside stereo header %+v or overlapping", w, right, r, l.Stereo)
+			buttons := []RECT{l.StereoColorBtn, l.StereoNormalizeBtn, l.StereoStyleBtn, l.StereoModeBtn}
+			for i, r := range buttons {
+				if r.Left < l.Stereo.Left || r.Right > l.Stereo.Right || r.Top < l.Stereo.Top || r.Bottom > l.Stereo.Bottom || rectW(r) < 30 || rectH(r) < 24 || rectsOverlap(r, stereoScopeRect(l.Stereo)) {
+					t.Fatalf("window %d, right %d: button %+v outside stereo controls %+v", w, right, r, l.Stereo)
 				}
-				end = r.Right
+				for _, b := range buttons[:i] {
+					if rectsOverlap(b, r) {
+						t.Fatalf("overlapping: %+v %+v", r, b)
+					}
+				}
 			}
 		}
 	}

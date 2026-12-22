@@ -409,7 +409,10 @@ func TestStereoPhosphorMappingPreservesDirections(t *testing.T) {
 }
 
 func TestStereoPhosphorLineScaleMatchesDotAndRay(t *testing.T) {
-	if stereoLineDisplayGain != 1.35 || stereoDisplayGain != stereoLineDisplayGain {
+	if stereoLineDisplayGain != 1.35 {
+		t.Fatalf("phosphor gain = %.2f, want 1.35", stereoLineDisplayGain)
+	}
+	if stereoDisplayGain != stereoLineDisplayGain {
 		t.Fatalf("shared display gain = phosphor %.2f direct %.2f, want 1.35", stereoLineDisplayGain, stereoDisplayGain)
 	}
 
@@ -1428,5 +1431,24 @@ func TestStereoPhosphorCurveEnergyHasNoGapsOnStraightRuns(t *testing.T) {
 		if state.energyLayers[stereoPhosphorCurrentLayer][10*state.width+x] <= 0 {
 			t.Fatalf("energy gap on straight run at x=%d", x)
 		}
+	}
+}
+
+func TestStereoRejoinsSharedPaintAfterDelayedMessage(t *testing.T) {
+	for _, style := range []int{0, 1, 2} {
+		s := newStereoPhosphorTestState(41, 41)
+		s.dc, s.bitmap = 1, 1
+		pts := []StereoPoint{{.3, .2}, {.2, .4}, {.1, .5}, {.1, .6}}
+		for _, tick := range []uint64{175, 176, 177, 179, 180, 181, 182, 183, 184, 185, 186} {
+			_, composed := s.advanceStyle(pts, tick*4, tick, 0, style, 41, 41)
+			if tick != 179 && tick%2 == 1 && composed {
+				t.Fatalf("style %d still repainting on odd tick %d", style, tick)
+			}
+			if tick >= 182 && tick%2 == 0 && !composed {
+				t.Fatalf("style %d missed shared paint %d", style, tick)
+			}
+		}
+		s.dc, s.bitmap = 0, 0
+		s.stopRenderPool()
 	}
 }

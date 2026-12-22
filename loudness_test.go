@@ -56,13 +56,13 @@ func TestUpdateMeterDisplayInitializesFromCurrentSnapshot(t *testing.T) {
 }
 
 func TestLoudnessMeterRefreshDueCapturesFinalFrame(t *testing.T) {
-	if !loudnessMeterRefreshDue(7, true, false) {
+	if !loudnessMeterRefreshDue(6, 7, true, false) {
 		t.Fatal("analysis stop between scheduled refreshes did not request a final meter frame")
 	}
-	if loudnessMeterRefreshDue(7, false, false) {
+	if loudnessMeterRefreshDue(6, 7, false, false) {
 		t.Fatal("idle meter requested an unnecessary refresh")
 	}
-	if !loudnessMeterRefreshDue(12, true, true) {
+	if !loudnessMeterRefreshDue(11, 12, true, true) {
 		t.Fatal("active meter missed its scheduled 20 Hz refresh")
 	}
 }

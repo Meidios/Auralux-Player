@@ -2,7 +2,7 @@
 
 ## BASS 2.4 — Un4seen Developments Ltd
 
-Auralux Player dynamically uses BASS for audio decoding, playback, FFT data and custom DSP. BASS is downloaded directly from the official Un4seen server on first launch and is not embedded in this source repository.
+Auralux Player dynamically uses BASS for audio decoding, playback, FFT data and custom DSP. The standard build downloads missing libraries directly from the official Un4seen server on first launch. Local offline test packages can include the libraries. This source repository contains no BASS binaries.
 
 Official package: `https://www.un4seen.com/files/bass24.zip`
 
@@ -33,3 +33,13 @@ Official package: `https://www.un4seen.com/files/bassasio14.zip`
 Used for optional low-latency ASIO output. BASSASIO is free for non-commercial use when the product does not generate income; commercial use requires the applicable Un4seen licence. The authoritative licence terms are included in the official package and on the BASSASIO website.
 
 No ownership of those third-party components is claimed by the Auralux Player source author.
+
+## Fluent UI System Icons
+
+Settings 16 Regular (work_settings.svg), copyright (c) 2020 Microsoft Corporation.
+Distributed under the [MIT license](assets/ui/fluent-system-icons-license.txt).
+
+## GitHub Octicons
+
+Mark GitHub 16 (work_github.svg), copyright (c) 2026 GitHub Inc.
+Distributed under the [MIT license](assets/ui/octicons-license.txt).

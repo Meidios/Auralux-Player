@@ -20,7 +20,7 @@ import (
 	"time"
 )
 
-const appVersion = "1.5.92"
+const appVersion = "2.0.0"
 const projectURL = "https://github.com/Meidios/Auralux-Player"
 const releasesURL = projectURL + "/releases"
 const latestAPI = "https://api.github.com/repos/Meidios/Auralux-Player/releases/latest"
@@ -304,5 +304,10 @@ func fetchSetup(ctx context.Context, c *http.Client, r stableRelease, dir string
 	if e = ctx.Err(); e != nil {
 		return "", e
 	}
-	return name, nil
+	// Keep only fully verified packages at predictable, version-specific paths.
+	path = filepath.Join(dir, a.Name)
+	if e = os.Rename(name, path); e != nil {
+		return "", e
+	}
+	return path, nil
 }

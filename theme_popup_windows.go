@@ -30,13 +30,14 @@ type drawItem struct {
 	data                         uintptr
 }
 type popupRow struct {
-	label     string
-	separator bool
+	label, shortcut    string
+	separator, heading bool
 }
 type popupSkin struct {
-	rows []popupRow
-	font uintptr
-	dpi  uint32
+	rows        []popupRow
+	font, small uintptr
+	dpi         uint32
+	minWidth    int32
 }
 
 var activePopup *popupSkin
@@ -52,13 +53,33 @@ var (
 	setControlTheme  = syscall.NewLazyDLL("uxtheme.dll").NewProc("SetWindowTheme")
 )
 
+func popupLabel(id uint32, label string) popupRow {
+	row := popupRow{label: label}
+	switch id {
+	case 0:
+		row.heading = label == tr("系统输入设备") || label == tr("系统输出设备") || label == tr("ASIO 输入 · 通道 1/2") || label == tr("ASIO 输出设备")
+	case 1:
+		if label == tr("使用帮助    F1") {
+			row.label = tr("使用帮助")
+			row.shortcut = "F1"
+		}
+	case 2101:
+		row.shortcut = "Enter"
+	case 2104:
+		row.shortcut = "Del"
+	case 2107:
+		row.shortcut = "Ctrl+C"
+	}
+	return row
+}
+
 func (p *popupSkin) prepare(m uintptr) {
-	info := menuInfo{mask: 2, brush: cachedBrush(cSurfaceRaised)}
+	info := menuInfo{mask: 2, brush: cachedBrush(cCard)}
 	info.size = uint32(unsafe.Sizeof(info))
 	setMenuInfo.Call(m, uintptr(unsafe.Pointer(&info)))
 	count, _, _ := getMenuCount.Call(m)
 	for i := 0; i < int(int32(count)); i++ {
-		item := menuItemInfo{mask: 0x100 | 0x40 | 4} // FTYPE, STRING, SUBMENU
+		item := menuItemInfo{mask: 0x100 | 0x40 | 4 | 2} // FTYPE, STRING, SUBMENU, ID
 		item.size = uint32(unsafe.Sizeof(item))
 		if ok, _, _ := getItemInfo.Call(m, uintptr(i), 1, uintptr(unsafe.Pointer(&item))); ok == 0 {
 			continue
@@ -67,7 +88,9 @@ func (p *popupSkin) prepare(m uintptr) {
 		item.label = uintptr(unsafe.Pointer(&buf[0]))
 		item.length = uint32(len(buf))
 		getItemInfo.Call(m, uintptr(i), 1, uintptr(unsafe.Pointer(&item)))
-		p.rows = append(p.rows, popupRow{syscall.UTF16ToString(buf), item.kind&MF_SEPARATOR != 0})
+		row := popupLabel(item.id, syscall.UTF16ToString(buf))
+		row.separator = item.kind&MF_SEPARATOR != 0
+		p.rows = append(p.rows, row)
 		item.mask = 0x100 | 0x20 // FTYPE and DATA; leave native string/state/submenu intact
 		item.kind |= 0x100       // MFT_OWNERDRAW
 		item.data = uintptr(len(p.rows))
@@ -78,9 +101,27 @@ func (p *popupSkin) prepare(m uintptr) {
 	}
 }
 
+func (a *App) trackDeviceMenu(menu uintptr, button RECT, align uintptr) uintptr {
+	r := a.logicalToPhysicalRect(button)
+	pt := POINT{r.Left, r.Bottom}
+	if align == TPM_RIGHTALIGN {
+		pt.X = r.Right
+	}
+	procClientToScreen.Call(a.hwnd, uintptr(unsafe.Pointer(&pt)))
+	return a.trackSizedPopup(menu, align|TPM_TOPALIGN|TPM_RETURNCMD, pt, rectW(r))
+}
+
 func (a *App) trackPopup(m, flags uintptr, pt POINT) uintptr {
-	p := &popupSkin{dpi: a.currentDPI(), font: createFont(scaleDPI(14, a.currentDPI()), FW_NORMAL)}
+	return a.trackSizedPopup(m, flags, pt, 0)
+}
+
+func (a *App) trackSizedPopup(m, flags uintptr, pt POINT, minWidth int32) uintptr {
+	p := &popupSkin{minWidth: minWidth, dpi: a.currentDPI(), font: createFont(scaleDPI(14, a.currentDPI()), FW_NORMAL)}
 	defer deleteObject(p.font)
+	p.small = createFont(scaleDPI(12, p.dpi), FW_SEMIBOLD)
+	defer deleteObject(p.small)
+	a.clearNavigation()
+	a.releaseFeedback()
 	prev := activePopup
 	activePopup = p
 	defer func() { activePopup = prev }()
@@ -129,8 +170,17 @@ func (p *popupSkin) handle(hwnd uintptr, msg uint32, lp uintptr) bool {
 			return true
 		}
 		dc, _, _ := windowDC.Call(hwnd)
-		it.width = uint32(measureTextWidth(dc, row.label, p.font) + s(38))
-		it.height = uint32(s(30))
+		font := p.font
+		it.height = uint32(s(32))
+		if row.heading {
+			font = p.small
+			it.height = uint32(s(26))
+		}
+		width := measureTextWidth(dc, row.label, font) + s(46)
+		if row.shortcut != "" {
+			width += s(78)
+		}
+		it.width = uint32(max(p.minWidth, s(194), min(s(620), width)))
 		releaseDC.Call(hwnd, dc)
 		return true
 	case 0x2b: // WM_DRAWITEM
@@ -140,17 +190,22 @@ func (p *popupSkin) handle(hwnd uintptr, msg uint32, lp uintptr) bool {
 		}
 		row := p.rows[it.data-1]
 		r := it.rect
-		fill(it.dc, r, cSurfaceRaised)
+		fill(it.dc, r, cCard)
 		if row.separator {
 			y := (r.Top + r.Bottom) / 2
-			line(it.dc, r.Left+s(8), y, r.Right-s(8), y, cBorder, 1)
+			line(it.dc, r.Left+s(8), y, r.Right-s(8), y, cEdge, 1)
 			return true
 		}
-		fg, bg := cText, cSurfaceRaised
+		if row.heading {
+			r.Left += s(14)
+			text(it.dc, row.label, r, p.small, cMuted, DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS)
+			return true
+		}
+		fg, hint, bg := cText, cMuted, cCard
 		if it.state&6 != 0 {
-			fg = cFaint
+			fg, hint = cDisabled, cDisabled
 		} else if it.state&1 != 0 {
-			bg = cBlueDark
+			bg, hint = selectionOn(cCard), cText
 			fillRound(it.dc, inflateRect(r, -s(2), -s(1)), s(4), bg)
 		}
 		if it.state&8 != 0 {
@@ -158,7 +213,11 @@ func (p *popupSkin) handle(hwnd uintptr, msg uint32, lp uintptr) bool {
 		}
 		r.Left += s(27)
 		r.Right -= s(12)
-		text(it.dc, row.label, r, p.font, fg, DT_LEFT|DT_SINGLELINE|DT_VCENTER)
+		if row.shortcut != "" {
+			text(it.dc, row.shortcut, r, p.small, hint, DT_RIGHT|DT_SINGLELINE|DT_VCENTER)
+			r.Right -= s(78)
+		}
+		text(it.dc, fitTrackName(it.dc, row.label, rectW(r), p.font), r, p.font, fg, DT_LEFT|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS)
 		return true
 	}
 	return false

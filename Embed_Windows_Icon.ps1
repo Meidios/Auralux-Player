@@ -72,6 +72,24 @@ public static class AuraluxIconResourceWriter
     public static void Write(string exePath, string iconPath, string version)
     {
         IconImage[] images = ReadIcon(iconPath);
+        // The Go linker leaves a pointer to an empty COFF symbol table in
+        // stripped builds. Windows moves that section when adding resources
+        // without updating the pointer, which breaks Go build-info readers.
+        using (var stream = File.Open(exePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        using (var reader = new BinaryReader(stream))
+        {
+            stream.Position = 0x3c;
+            long pe = reader.ReadUInt32();
+            stream.Position = pe;
+            if (reader.ReadUInt32() != 0x4550)
+                throw new InvalidDataException("Invalid PE signature");
+            stream.Position = pe + 12;
+            if (reader.ReadUInt32() != 0 && reader.ReadUInt32() == 0)
+            {
+                stream.Position = pe + 12;
+                stream.Write(new byte[4], 0, 4);
+            }
+        }
         IntPtr update = BeginUpdateResourceW(exePath, false);
         if (update == IntPtr.Zero)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not open EXE resources");

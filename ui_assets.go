@@ -44,8 +44,7 @@ func loadEmbeddedUIAssets() (map[string]*UIBitmap, error) {
 			return nil, fmt.Errorf("create %s: %w", path, err)
 		}
 		name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		// Keep the established PNG artwork authoritative during the migration.
-		// SVG is used only when no same-name PNG asset exists.
+		// Legacy artwork remains the fallback if a vector cannot be loaded.
 		if _, exists := assets[name]; exists {
 			continue
 		}
@@ -57,15 +56,18 @@ func loadEmbeddedUIAssets() (map[string]*UIBitmap, error) {
 		return nil, err
 	}
 	for _, path := range svgPaths {
+		// Workspace SVGs are rasterized lazily at the actual device size.
+		// Avoid building every hover/theme combination at 96 and 192 pixels.
+		if strings.HasPrefix(filepath.Base(path), "work_") {
+			continue
+		}
 		data, err := embeddedUIAssets.ReadFile(path)
 		if err != nil {
 			destroyUIAssets(assets)
 			return nil, err
 		}
 		name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-		// A PNG family is authoritative as a whole. This check must happen
-		// before generating SVG hover/day/2x variants; otherwise a base PNG
-		// can still be shadowed by generated names such as name_hover.
+		// New vector controls use a separate exact-DPI cache. Do not overwrite their PNG fallbacks.
 		if _, exists := assets[name]; exists {
 			continue
 		}
@@ -84,7 +86,8 @@ func loadEmbeddedUIAssets() (map[string]*UIBitmap, error) {
 				tint = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
 			}
 			if variant.hover {
-				tint = svgHoverIconTint(variant.day)
+				ink, _ := themeInk(variant.day)
+				tint = iconColor(ink)
 				if name == "correlation_thumb" {
 					tint = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
 				}
@@ -172,7 +175,10 @@ func drawUIAsset(dc uintptr, assets map[string]*UIBitmap, name string, r RECT) b
 			assetName += "_2x"
 		}
 	}
-	asset := assets[assetName]
+	return blitAsset(dc, assets[assetName], r)
+}
+
+func blitAsset(dc uintptr, asset *UIBitmap, r RECT) bool {
 	if asset == nil || asset.Handle == 0 || rectW(r) <= 0 || rectH(r) <= 0 {
 		return false
 	}
@@ -194,9 +200,47 @@ func drawUIAsset(dc uintptr, assets map[string]*UIBitmap, name string, r RECT) b
 	return ok != 0
 }
 
-func svgHoverIconTint(day bool) color.NRGBA {
-	if day {
-		return color.NRGBA{R: 36, G: 116, B: 183, A: 255}
+func iconColor(tint uint32) color.NRGBA {
+	return color.NRGBA{R: uint8(tint), G: uint8(tint >> 8), B: uint8(tint >> 16), A: 255}
+}
+
+// Each migrated icon uses its canonical SVG at the physical target size.
+// Cached colors come only from the two palettes, never from animation frames.
+type vectorKey struct {
+	name string
+	size int32
+	tint uint32
+}
+
+func (a *App) releaseVectors() {
+	for _, bmp := range a.vectors {
+		if bmp != nil {
+			deleteObject(bmp.Handle)
+		}
 	}
-	return color.NRGBA{R: 168, G: 220, B: 255, A: 255}
+	a.vectors = nil
+}
+func (a *App) vector(dc uintptr, name, legacy string, box RECT, size int32, tint uint32) {
+	a.vectorAt(dc, name, legacy, box, size, scaleDPI(size, a.currentDPI()), tint)
+}
+
+func (a *App) vectorAt(dc uintptr, name, legacy string, box RECT, size, pixels int32, tint uint32) {
+	k := vectorKey{name, pixels, tint}
+	if a.vectors == nil {
+		a.vectors = make(map[vectorKey]*UIBitmap)
+	}
+	bmp, found := a.vectors[k]
+	if !found {
+		if data, err := embeddedUIAssets.ReadFile("assets/ui/" + name + ".svg"); err == nil {
+			col := iconColor(tint)
+			if img, err := rasterizeSVGIcon(data, int(k.size), col); err == nil {
+				bmp, _ = createAlphaBitmap(img)
+			}
+		}
+		a.vectors[k] = bmp
+	}
+	r := makeRect(box.Left+(rectW(box)-size)/2, box.Top+(rectH(box)-size)/2, size, size)
+	if !blitAsset(dc, bmp, r) {
+		drawUIAsset(dc, a.uiImages, legacy, box)
+	}
 }

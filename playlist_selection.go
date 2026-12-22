@@ -135,16 +135,23 @@ func (a *App) playlistMultiSelectActive() bool {
 
 // applyPlaylistRowClick routes a left click inside the playlist panel through
 // the Ctrl / Shift selection rules.
-func (a *App) applyPlaylistRowClick(p *Playlist, idx int) {
+func (a *App) applyPlaylistRowClick(p *Playlist, idx int, ctrl, shift bool) {
 	switch {
-	case keyDown(VK_SHIFT):
+	case shift:
 		a.playlistSel.clickRange(p.ID, idx, p.Selected)
-	case keyDown(VK_CONTROL):
+	case ctrl:
 		a.playlistSel.clickToggle(p.ID, idx, p.Selected)
 		if only, ok := a.playlistSel.collapse(); ok {
 			a.playlistSel.reset()
 			p.Selected = only
 			return
+		}
+		if !a.playlistSel.containsRow(p.ID, idx) {
+			// Keep the inspector and single-file actions on a selected row.
+			rows := a.selectedRows()
+			if len(rows) > 0 {
+				idx = rows[0]
+			}
 		}
 	default:
 		a.playlistSel.clickSingle(p.ID, idx)

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"reflect"
+	"runtime"
 	"syscall"
 	"testing"
 	"unsafe"
@@ -123,6 +124,8 @@ func TestHdropFormatEtcSupport(t *testing.T) {
 // first word has to point at the callback array, and each object must publish
 // exactly the slots its interface declares.
 func TestComVtableLayoutMatchesInterfaces(t *testing.T) {
+	dropDataObject := newFileDataObject(nil)
+	defer dataRelease(dropDataObject.ptr())
 	enumerator := newFormatEnumerator(0)
 	for _, test := range []struct {
 		name    string
@@ -132,7 +135,7 @@ func TestComVtableLayoutMatchesInterfaces(t *testing.T) {
 		// IUnknown (3) + IDataObject (9: GetData, GetDataHere, QueryGetData,
 		// GetCanonicalFormatEtc, SetData, EnumFormatEtc, DAdvise, DUnadvise,
 		// EnumDAdvise).
-		{"IDataObject", &dropDataObject, 12},
+		{"IDataObject", &dropDataObject.comObject, 12},
 		{"IDropSource", &dropSourceObject, 5},
 		// IUnknown (3) + IEnumFORMATETC (4: Next, Skip, Reset, Clone).
 		{"IEnumFORMATETC", &enumerator.comObject, 7},
@@ -160,12 +163,15 @@ func TestComVtableLayoutMatchesInterfaces(t *testing.T) {
 }
 
 func TestDataObjectQueryInterface(t *testing.T) {
+	dropDataObject := newFileDataObject(nil)
+	defer dataRelease(dropDataObject.ptr())
 	var ppv uintptr
 	for _, iid := range []oleGUID{iidIUnknown, iidIDataObject} {
 		given := iid
 		if hr := dataObjectQueryInterface(dropDataObject.ptr(), uintptr(unsafe.Pointer(&given)), uintptr(unsafe.Pointer(&ppv))); hr != hrSOK {
 			t.Fatalf("QueryInterface returned 0x%08X, want S_OK", uint32(hr))
 		}
+		dataRelease(ppv)
 		if ppv != dropDataObject.ptr() {
 			t.Fatalf("QueryInterface returned %#x, want the object itself", ppv)
 		}
@@ -180,6 +186,8 @@ func TestDataObjectQueryInterface(t *testing.T) {
 }
 
 func TestEnumFormatEtcAdvertisesHDROP(t *testing.T) {
+	dropDataObject := newFileDataObject(nil)
+	defer dataRelease(dropDataObject.ptr())
 	var enum uintptr
 	if hr := dataObjectEnumFormatEtc(dropDataObject.ptr(), datadirGet, uintptr(unsafe.Pointer(&enum))); hr != hrSOK || enum == 0 {
 		t.Fatalf("EnumFormatEtc(DATADIR_GET) = 0x%08X, enum=%#x", uint32(hr), enum)
@@ -329,10 +337,10 @@ func TestFormatEnumeratorQueryInterfaceRefCounts(t *testing.T) {
 // GetData is the path Explorer actually calls, so lock down the STGMEDIUM it
 // hands over and the bytes inside the HGLOBAL.
 func TestDataObjectGetDataDeliversHDROPMedium(t *testing.T) {
-	previous := dragDropBlob
-	defer func() { dragDropBlob = previous }()
 	paths := []string{`C:\Audio\kick.wav`, `C:\Audio\snare.wav`}
-	dragDropBlob = dropFilesBytes(paths)
+	dragDropBlob := dropFilesBytes(paths)
+	dropDataObject := newFileDataObject(dragDropBlob)
+	defer dataRelease(dropDataObject.ptr())
 
 	fe := formatEtc{CfFormat: CF_HDROP, DwAspect: DVASPECT_CONTENT, Tymed: TYMED_HGLOBAL}
 	var medium stgMedium
@@ -392,10 +400,10 @@ func TestDropSourceDragDecisions(t *testing.T) {
 // target does, including the `while (Next(1, &fe, &c) == S_OK)` walk that used
 // to spin forever.
 func TestDropTargetConsumesPublishedVtable(t *testing.T) {
-	previous := dragDropBlob
-	defer func() { dragDropBlob = previous }()
 	paths := []string{`C:\Audio\kick.wav`, `C:\Audio\snare.wav`}
-	dragDropBlob = dropFilesBytes(paths)
+	dragDropBlob := dropFilesBytes(paths)
+	dropDataObject := newFileDataObject(dragDropBlob)
+	defer dataRelease(dropDataObject.ptr())
 
 	// Slots are numbered the way COM numbers them: the three IUnknown methods
 	// first, then the interface's own methods.
@@ -418,17 +426,27 @@ func TestDropTargetConsumesPublishedVtable(t *testing.T) {
 	dataObject := dropDataObject.ptr()
 	iid := iidIDataObject
 	var queried uintptr
+	// Go callbacks can grow this test's stack. Pin COM out parameters for
+	// the complete vtable walk, including callbacks reached via uintptr.
+	var pinned runtime.Pinner
+	defer pinned.Unpin()
+	pinned.Pin(&iid)
+	pinned.Pin(&queried)
 	if hr := call(dataObject, slotQueryInterface, dataObject, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&queried))); hr != hrSOK || queried != dataObject {
 		t.Fatalf("vtable QueryInterface = 0x%08X, ptr=%#x", uint32(hr), queried)
 	}
 
+	defer dataRelease(queried)
 	var enumerator uintptr
+	pinned.Pin(&enumerator)
 	if hr := call(dataObject, slotEnumFormatEtc, dataObject, datadirGet, uintptr(unsafe.Pointer(&enumerator))); hr != hrSOK || enumerator == 0 {
 		t.Fatalf("vtable EnumFormatEtc = 0x%08X, enum=%#x", uint32(hr), enumerator)
 	}
 
 	var format formatEtc
 	var fetched uint32
+	pinned.Pin(&format)
+	pinned.Pin(&fetched)
 	seen := 0
 	for {
 		hr := call(enumerator, slotEnumNext, enumerator, 1, uintptr(unsafe.Pointer(&format)), uintptr(unsafe.Pointer(&fetched)))
@@ -454,6 +472,7 @@ func TestDropTargetConsumesPublishedVtable(t *testing.T) {
 	}
 
 	var medium stgMedium
+	pinned.Pin(&medium)
 	if hr := call(dataObject, slotGetData, dataObject, uintptr(unsafe.Pointer(&format)), uintptr(unsafe.Pointer(&medium))); hr != hrSOK {
 		t.Fatalf("vtable GetData = 0x%08X", uint32(hr))
 	}

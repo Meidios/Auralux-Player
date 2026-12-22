@@ -1795,6 +1795,10 @@ func (s *stereoPhosphorState) advanceStyle(points []StereoPoint, sequence, tick 
 	if s.tickValid && tick == s.lastTick {
 		return true, false
 	}
+	// An early compose on a coalesced odd tick is a one-off catch-up.
+	// As soon as consecutive ticks resume, align with the even spectrum/VU
+	// paints instead of repainting the workspace on both halves forever.
+	missedTick := s.tickValid && tick > s.lastTick+1
 	s.lastTick, s.tickValid = tick, true
 	s.renderStyle = style
 	displayFrame := stereoLineDisplayFrame(tick)
@@ -1848,7 +1852,7 @@ func (s *stereoPhosphorState) advanceStyle(points []StereoPoint, sequence, tick 
 	}
 	// If UI message coalescing skips the nominal even tick, compose the newest
 	// available frame once; never replay obsolete pixel passes to catch up.
-	compose := stereoLineShouldComposeFrame(tick, s.lastComposedTick, s.composedFrameValid)
+	compose := (missedTick || stereoLineCompletesFrame(tick)) && stereoLineShouldComposeFrame(tick, s.lastComposedTick, s.composedFrameValid)
 	if compose && (!s.composedFrameValid || displayFrame > s.lastComposedFrame) {
 		if style == 0 {
 			s.drawRecentLine(mode)

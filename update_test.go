@@ -23,7 +23,7 @@ func fixtureClient(code int, data []byte) *http.Client {
 	})}
 }
 func fixtureRelease(b []byte) stableRelease {
-	const v = "1.10.0"
+	const v = "2.10.0"
 	name := "AuraluxPlayer-" + v + "-windows-x64-setup.exe"
 	return stableRelease{Tag: "v" + v, Assets: []releaseAsset{{Name: name, State: "uploaded", URL: releasesURL + "/download/v" + v + "/" + name, Size: int64(len(b)), Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(b))}}}
 }
@@ -35,7 +35,7 @@ func TestUpdateCheckAcrossLaunches(t *testing.T) {
 	}
 	ctx := context.Background()
 	for _, status := range []int{404, 429, 200} {
-		r, e := fetchRelease(ctx, fixtureClient(status, []byte(`{"tag_name":"v1.10.0"}`)))
+		r, e := fetchRelease(ctx, fixtureClient(status, []byte(`{"tag_name":"v2.10.0"}`)))
 		switch status {
 		case 404:
 			if e != nil || r.Tag != "" {
@@ -61,7 +61,7 @@ func TestUpdateCheckAcrossLaunches(t *testing.T) {
 	if p.offer(r, false) || !p.offer(r, true) {
 		t.Fatal("skip must affect auto checks only")
 	}
-	r.Tag = "v2.0.0"
+	r.Tag = "v3.0.0"
 	if !p.offer(r, false) {
 		t.Fatal("skip leaked to following version")
 	}
