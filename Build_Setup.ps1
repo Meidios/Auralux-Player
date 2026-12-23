@@ -22,6 +22,8 @@ try {
     $exe = Join-Path $payload.FullName 'AuraluxPlayer.exe'
     & $Go build -trimpath -buildvcs=false '-ldflags=-H=windowsgui -s -w -X main.installMode=installed' -o $exe .
     if ($LASTEXITCODE) { throw 'Go build failed.' }
+    $probe = & "$PSScriptRoot\Build_UpdateProbe.ps1" -Go $Go -Archive (Join-Path $out 'update-probes')
+    Write-Host "Native verification program (outside payload): $probe"
     & "$PSScriptRoot\Embed_Windows_Icon.ps1" -ExePath $exe -IconPath "$PSScriptRoot\Auralux.ico"
     & $Compiler '/Qp' "/DAppVersion=$version" "/DPayload=$($payload.FullName)" @runtimeArgs "/O$($payload.FullName)" "$PSScriptRoot\installer\AuraluxPlayer.iss"
     if ($LASTEXITCODE) { throw 'Inno Setup failed.' }

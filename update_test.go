@@ -24,8 +24,7 @@ func fixtureClient(code int, data []byte) *http.Client {
 }
 func fixtureRelease(b []byte) stableRelease {
 	const v = "2.10.0"
-	name := "AuraluxPlayer-" + v + "-windows-x64-setup.exe"
-	return stableRelease{Tag: "v" + v, Assets: []releaseAsset{{Name: name, State: "uploaded", URL: releasesURL + "/download/v" + v + "/" + name, Size: int64(len(b)), Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(b))}}}
+	return stableRelease{Tag: "v" + v, github: true, target: manifest{Version: v, File: setupName(v), Size: int64(len(b)), SHA256: fmt.Sprintf("%x", sha256.Sum256(b))}}
 }
 func TestUpdateCheckAcrossLaunches(t *testing.T) {
 	d := t.TempDir()
@@ -35,20 +34,8 @@ func TestUpdateCheckAcrossLaunches(t *testing.T) {
 	}
 	ctx := context.Background()
 	for _, status := range []int{404, 429, 200} {
-		r, e := fetchRelease(ctx, fixtureClient(status, []byte(`{"tag_name":"v2.10.0"}`)))
-		switch status {
-		case 404:
-			if e != nil || r.Tag != "" {
-				t.Fatal(r, e)
-			}
-		case 429:
-			if e == nil {
-				t.Fatal("rate limit treated as success")
-			}
-		case 200:
-			if e != nil || !p.offer(r, false) {
-				t.Fatal("later launch did not discover release", e)
-			}
+		if _, e := fetchRelease(ctx, fixtureClient(status, []byte(`{"tag_name":"v2.10.0"}`))); e == nil {
+			t.Fatal("missing signed release accepted", status)
 		}
 		p, _, _ = recordLaunch(d, appVersion)
 	}
@@ -61,7 +48,7 @@ func TestUpdateCheckAcrossLaunches(t *testing.T) {
 	if p.offer(r, false) || !p.offer(r, true) {
 		t.Fatal("skip must affect auto checks only")
 	}
-	r.Tag = "v3.0.0"
+	r.Tag = "v2.11.0"
 	if !p.offer(r, false) {
 		t.Fatal("skip leaked to following version")
 	}
@@ -71,7 +58,7 @@ func TestUpdateCheckAcrossLaunches(t *testing.T) {
 	}
 	for _, data := range []string{`{"tag_name":"v9.0.0","prerelease":true}`, `{"tag_name":"v9.0.0","draft":true}`, `{"tag_name":"v1.0.0"}`} {
 		r, e := fetchRelease(ctx, fixtureClient(200, []byte(data)))
-		if e != nil || p.offer(r, true) {
+		if e == nil || p.offer(r, true) {
 			t.Fatal(r, e)
 		}
 	}
@@ -86,7 +73,7 @@ func TestUpdateDownloadIntegrityAndCancel(t *testing.T) {
 	r := fixtureRelease(data)
 	for _, mode := range []string{"good", "truncated", "oversize", "corrupt", "cancel", "wrong-source", "missing-digest", "wrong-arch", "http-error"} {
 		t.Run(mode, func(t *testing.T) {
-			asset := r.Assets[0]
+			rr := r
 			b := append([]byte(nil), data...)
 			code := 200
 			switch mode {
@@ -97,16 +84,14 @@ func TestUpdateDownloadIntegrityAndCancel(t *testing.T) {
 			case "corrupt":
 				b[1] ^= 1
 			case "wrong-source":
-				asset.URL = "https://example.com/setup.exe"
+				rr.github = false
 			case "missing-digest":
-				asset.Digest = ""
+				rr.target.SHA256 = ""
 			case "wrong-arch":
-				asset.Name = "arm64-setup.exe"
+				rr.target.File = "arm64-setup.exe"
 			case "http-error":
 				code = 503
 			}
-			rr := r
-			rr.Assets = []releaseAsset{asset}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			d := t.TempDir()

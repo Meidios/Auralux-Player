@@ -159,11 +159,14 @@ func (a *App) showDownloadProgress(n int) {
 }
 
 func updateFailure(err error) string {
+	if errors.Is(err, errInvalid) {
+		return tr(errInvalid.Error())
+	}
 	var network net.Error
-	if errors.As(err, &network) {
+	if errors.As(err, &network) || errors.Is(err, context.Canceled) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return tr("更新连接失败")
 	}
-	return err.Error()
+	return tr(err.Error())
 }
 
 func (a *App) finishUpdateJob() {
@@ -202,7 +205,14 @@ func (a *App) finishUpdateJob() {
 			case newer(res.release.version(), appVersion):
 				h.status = tr("跳过此版本") + " · " + res.release.version()
 			default:
-				h.status = tr("当前已是最新版本")
+				source := "GitHub"
+				if res.release.cos {
+					source = "COS"
+					if res.release.github {
+						source = "GitHub + COS"
+					}
+				}
+				h.status = tr("当前已是最新版本") + "   ·   " + source
 			}
 			return
 		}

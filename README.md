@@ -4,7 +4,7 @@
 
 ## 简体中文
 
-Auralux Player 是一款面向声音设计师和音乐制作人的 Windows x64 音频播放器。把一组音效或混音拖入播放列表，就能在试听时同时观察波形、频谱、响度和立体声声场。当前版本为 **2.0.0**。
+Auralux Player 是一款面向声音设计师和音乐制作人的 Windows x64 音频播放器。把一组音效或混音拖入播放列表，就能在试听时同时观察波形、频谱、响度和立体声声场。当前版本为 **2.0.1**。
 
 播放器使用 Go 与 Win32，仪表、文件信息和播放控制已接入 Direct2D / DirectWrite。响度历史曲线、频谱轮廓与峰值标记、声场网格使用 Direct2D 抗锯齿绘制，保留 GDI 回退。New 新建列表，Add 添加音频。单击选择后检查文件信息，双击播放。Tab 或 Shift+Tab 移动焦点，Enter 执行，Esc 退出。左上角按钮可收起或展开播放列表与文件信息，重启后保留状态。右侧仪表与声场始终显示，可拖动分隔条调整宽度。在仪表上方用 IN 选择监听输入，用 OUT 选择播放设备。拖动波形下方的分隔条调整高度，双击单条分隔线恢复该区域，点击右上角设置齿轮，在「常规」选择「恢复默认布局」后保存。
 
@@ -23,13 +23,13 @@ Auralux Player 是一款面向声音设计师和音乐制作人的 Windows x64 �
 
 ### 安装、帮助与升级
 
-从 [2.0.0 发布页](https://github.com/Meidios/Auralux-Player/releases/tag/v2.0.0) 下载 Windows x64 安装包，或按下方步骤从源码构建。播放音量首次启动时为 100%，之后会记住上次的音量和静音状态。菜单、帮助和更新窗口会随播放器切换深浅色主题。
+从 [2.0.1 发布页](https://github.com/Meidios/Auralux-Player/releases/tag/v2.0.1) 下载 Windows x64 安装包，或按下方步骤从源码构建。播放音量首次启动时为 100%，之后会记住上次的音量和静音状态。菜单、帮助和更新窗口会随播放器切换深浅色主题。
 
 2.0 安装包需要管理员权限，首次安装默认使用 `C:\Program Files\Auralux Player`，可以在向导中更改目录。完成页可选择是否运行播放器。安装版将设置和播放列表保存在当前用户的 `%LOCALAPPDATA%\AuraluxPlayer\runtime\config`。如需从便携版迁移，先退出播放器，再选择原 EXE 所在目录。首次创建用户配置时会复制该目录下的旧配置。已有完整的 `runtime` 可以离线使用，否则首次启动会下载音频运行库。
 
 仪表、播放控件、文件信息和状态提示固定使用英文。菜单、帮助和更新等对话框默认跟随 Windows 显示语言，支持简体中文、繁體中文和 English；其他语言回退到英文。在右上角「设置 → 常规」中选择语言并保存，重新打开播放器后生效。安装完成页可以选择打开 Windows 默认应用设置，为需要的音频格式指定播放器。跳过会保留原来的默认应用。
 
-在「设置 → 关于」访问 [MEIDIOS 官网](https://www.meidios.cc/) 和 [GitHub 项目](https://github.com/Meidios/Auralux-Player)。按 F1 打开使用帮助。「更新」可查看离线更新记录和检查 GitHub 正式版。启动检查发现新版后，点击齿轮左侧的提示开始下载。手动检查会分别确认下载与安装。关闭设置不影响下载。安装包通过大小和 SHA-256 校验后，可选择「重启更新」。下次检查会按正式版信息复验缓存。
+在「设置 → 关于」访问 [MEIDIOS 官网](https://www.meidios.cc/) 和 [GitHub 项目](https://github.com/Meidios/Auralux-Player)。按 F1 打开使用帮助。「更新」可查看离线更新记录。2.0.1 同时检查 GitHub 和腾讯云 COS 的 2.x 正式版，验证清单签名后选择较新版本。两源同版同包时优先从 COS 下载，失败后可自动切换到 GitHub。公开的 2.0.0 仍只检查 GitHub。启动检查发现新版后，点击齿轮左侧的提示开始下载。手动检查会分别确认下载与安装。关闭设置不影响下载。安装包通过大小和 SHA-256 校验后，可选择「重启更新」。下次检查会按正式版信息复验缓存。
 
 ### 从源码构建
 
@@ -52,7 +52,7 @@ Auralux Player 是一款面向声音设计师和音乐制作人的 Windows x64 �
 
 ## English
 
-Auralux Player is a Windows x64 audio player for sound designers and music producers. Drop a set of sound effects or mixes into a playlist to audition them while watching their waveforms, spectra, loudness and stereo image. The current version is **2.0.0**.
+Auralux Player is a Windows x64 audio player for sound designers and music producers. Drop a set of sound effects or mixes into a playlist to audition them while watching their waveforms, spectra, loudness and stereo image. The current version is **2.0.1**.
 
 The player uses Direct2D and DirectWrite for the meters, inspector and transport. Direct2D also antialiases loudness history, spectrum contours and peak markers, and stereo field grids. GDI remains available as a fallback. New creates a playlist and Add opens files. Select a file to inspect it or double-click to play. Use Tab or Shift+Tab to move focus, Enter to activate and Esc to dismiss. Use the top-left button to show or hide the library and inspector. The player remembers this choice on restart. The meters and stereo field stay visible on the right. Use IN and OUT above the meters to select the monitoring input and playback device. Drag the divider to adjust their width. Double-click a divider to reset its section or restore the whole layout in Settings > General and save.
 
@@ -71,13 +71,13 @@ Ctrl-click or Shift-click to select multiple files. Drag a single file and relea
 
 ### Installation, help and updates
 
-Download the Windows x64 installer from the [2.0.0 release page](https://github.com/Meidios/Auralux-Player/releases/tag/v2.0.0), or build it from source using the steps below. Playback starts at 100% volume and remembers the last level and mute state. Menus, Help and update dialogs follow the light or dark theme selected in the player.
+Download the Windows x64 installer from the [2.0.1 release page](https://github.com/Meidios/Auralux-Player/releases/tag/v2.0.1), or build it from source using the steps below. Playback starts at 100% volume and remembers the last level and mute state. Menus, Help and update dialogs follow the light or dark theme selected in the player.
 
 The 2.0 installer requires administrator approval. A fresh installation defaults to `C:\Program Files\Auralux Player`. You can change the folder and choose whether to launch the player on the final page. The installed player keeps settings and playlists in `%LOCALAPPDATA%\AuraluxPlayer\runtime\config`. To migrate a portable copy, close it and select its EXE folder in the wizard. A new user profile imports that folder's settings on first launch. A complete `runtime` folder supports offline playback. Otherwise the player downloads the audio libraries on first launch.
 
 Meters, playback controls, file information and status messages stay in English. Menus and dialogs, including Help and Updates, follow your Windows display language and fall back to English. Choose a language in **Settings > General**, save, then reopen the player. On the final setup page you may also open Windows Default Apps to choose the audio formats to associate. Leaving this option unchecked preserves existing defaults.
 
-Open **Settings > About** for the [MEIDIOS website](https://www.meidios.cc/) and [GitHub project](https://github.com/Meidios/Auralux-Player). Press F1 for the guide. **Updates** includes offline release notes and checks GitHub for stable releases. When a startup check finds an update, click the prompt next to Settings to download it. Manual checks ask separately before downloading and installing. Downloads continue when Settings closes. Choose **Restart to update** after size and SHA-256 verification. The next check verifies the cached installer against the latest release.
+Open **Settings > About** for the [MEIDIOS website](https://www.meidios.cc/) and [GitHub project](https://github.com/Meidios/Auralux-Player). Press F1 for the guide. **Updates** includes offline release notes and, in 2.0.1, checks GitHub and Tencent COS for signed 2.x stable releases. The newer verified version wins. When both sources agree on the installer, downloads start with COS and retry on GitHub if needed. The published 2.0.0 still checks GitHub only. When a startup check finds an update, click the prompt next to Settings to download it. Manual checks ask separately before downloading and installing. Downloads continue when Settings closes. Choose **Restart to update** after size and SHA-256 verification. The next check verifies the cached installer against the latest release.
 
 ### Build from source
 

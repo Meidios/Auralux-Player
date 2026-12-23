@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,13 +23,27 @@ func TestSettingsDestinations(t *testing.T) {
 
 func TestUpdateStableEndpoint(t *testing.T) {
 	if os.Getenv("AURALUX_CHECK_RELEASE") != "1" {
-		t.Skip("requires live GitHub check")
+		t.Skip("requires live GitHub and COS checks")
 	}
 	r, err := fetchRelease(context.Background(), updateClient(false))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("GitHub stable response: tag=%q", r.Tag)
+	if !r.cos || !r.github {
+		t.Fatal("both sources must verify the same stable release", r.Tag, r.cos, r.github)
+	}
+	for _, cos := range []bool{true, false} {
+		single := r
+		single.cos, single.github = cos, !cos
+		asset, ok := single.setup()
+		if !ok {
+			t.Fatal("no signed installer")
+		}
+		if err := streamSetup(context.Background(), updateClient(true), asset, io.Discard, nil); err != nil {
+			t.Fatalf("COS=%v failed: %s", cos, updateFailure(err))
+		}
+		t.Logf("COS=%v %s %d %s", cos, r.Tag, asset.Size, asset.Digest)
+	}
 }
 
 func TestUpdateVerifiedCache(t *testing.T) {
@@ -39,7 +54,7 @@ func TestUpdateVerifiedCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if path != filepath.Join(dir, r.Assets[0].Name) {
+	if path != filepath.Join(dir, r.target.File) {
 		t.Fatal(path)
 	}
 	f := verifiedInstaller(dir, r)
@@ -51,7 +66,7 @@ func TestUpdateVerifiedCache(t *testing.T) {
 	}
 	f.Close()
 	other := fixtureRelease([]byte("wrong digest"))
-	other.Assets[0].Size = int64(len(content))
+	other.target.Size = int64(len(content))
 	if verifiedInstaller(dir, other) != nil {
 		t.Fatal("accepted a mismatched digest")
 	}
@@ -108,6 +123,15 @@ func TestUpdateStateAndCaption(t *testing.T) {
 	a.refreshUpdates()
 	if on, _, _ := modUser32.NewProc("IsWindowEnabled").Call(check); on != 0 {
 		t.Fatal("check enabled while busy")
+	}
+	for _, tc := range []struct {
+		cos, gh bool
+		source  string
+	}{{true, true, "GitHub + COS"}, {true, false, "COS"}, {false, true, "GitHub"}} {
+		finish("check", false, jobResult{release: stableRelease{Tag: "v" + appVersion, cos: tc.cos, github: tc.gh}})
+		if h.status != tr("当前已是最新版本")+"   ·   "+tc.source || h.updateLabel() != "" {
+			t.Fatal("wrong current channel", h.status)
+		}
 	}
 	finish("check", false, jobResult{release: r})
 	if h.hwnd != 0 || h.updateLabel() != tr("发现新版本") {
