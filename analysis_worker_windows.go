@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 )
@@ -85,13 +86,33 @@ type analysisPipeline struct {
 	head, count      int
 	active           atomic.Bool
 	wake, stop, done chan struct{}
+	idleAck          chan chan struct{}
 	once             sync.Once
 }
 
 func startAnalysis(e *AudioEngine) *analysisPipeline {
-	p := &analysisPipeline{wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	p := &analysisPipeline{idleAck: make(chan chan struct{}), wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
 	go p.run(e)
 	return p
+}
+
+// Wait for the current capture to return without permanently closing the
+// pipeline. A resumed UI tick configures it again after an aborted update.
+func (p *analysisPipeline) pauseForUpdate(ctx context.Context) {
+	p.configure(analysisSettings{})
+	ack := make(chan struct{})
+	select {
+	case p.idleAck <- ack:
+	case <-ctx.Done():
+		return
+	case <-p.done:
+		return
+	}
+	select {
+	case <-ack:
+	case <-ctx.Done():
+	case <-p.done:
+	}
 }
 func (p *analysisPipeline) shutdown() {
 	if p == nil {
@@ -156,6 +177,9 @@ func (p *analysisPipeline) run(e *AudioEngine) {
 		select {
 		case <-p.stop:
 			return
+		case ack := <-p.idleAck:
+			close(ack)
+			continue
 		case <-p.wake:
 		}
 		p.mu.Lock()

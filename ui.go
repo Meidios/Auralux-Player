@@ -1280,7 +1280,15 @@ func (a *App) drawWavePanel(dc uintptr) {
 		fillRound(dc, makeRect(playX-3, plot.Top-1, 6, 6), 3, cText)
 	}
 
-	steps := max(1, min(8, int(rectW(plot)/86)))
+	// The last tick shifts left at the panel edge. Leave enough space
+	// for that shift even when zoomed to milliseconds on an hour-long file.
+	labelW, tickSpacing := int32(88), int32(86)
+	if !live {
+		labelW = measureTextWidth(dc, axisTime(dur*endRatio, dur*span), a.fontTiny) + 2
+		edgeShift := max(int32(0), plot.Right+labelW/2+3-r.Right)
+		tickSpacing = max(tickSpacing, labelW+edgeShift+6)
+	}
+	steps := max(1, min(8, int(rectW(plot)/tickSpacing)))
 	for i := 0; i <= steps; i++ {
 		x := plot.Left + int32(i)*rectW(plot)/int32(steps)
 		label := "NOW"
@@ -1293,7 +1301,8 @@ func (a *App) drawWavePanel(dc uintptr) {
 			ratio := startRatio + span*float64(i)/float64(steps)
 			label = axisTime(dur*ratio, dur*span)
 		}
-		text(dc, label, makeRect(max(r.Left+3, min(r.Right-91, x-44)), plot.Bottom+4, 88, 16), a.fontTiny, cMuted, DT_CENTER|DT_VCENTER|DT_SINGLELINE)
+		left := max(r.Left+3, min(r.Right-3-labelW, x-labelW/2))
+		text(dc, label, makeRect(left, plot.Bottom+4, labelW, 16), a.fontTiny, cMuted, DT_CENTER|DT_VCENTER|DT_SINGLELINE)
 	}
 
 	if cacheHit && a.over(plot) {

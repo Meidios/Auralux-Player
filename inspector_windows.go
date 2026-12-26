@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"runtime"
@@ -29,7 +30,7 @@ func (a *App) trackOffline(t Track) bool {
 }
 
 func (a *App) requestDetails(path string) {
-	if path == "" || a.hwnd == 0 || !a.engineReady.Load() || a.inspector.pending != nil {
+	if path == "" || a.hwnd == 0 || a.updateClosing || !a.engineReady.Load() || a.inspector.pending != nil {
 		return
 	}
 	if entry, ok := a.inspector.entries[path]; ok {
@@ -46,8 +47,14 @@ func (a *App) requestDetails(path string) {
 	result := make(chan fileDetails, 1)
 	a.inspector.pending = result
 	hwnd, engine := a.hwnd, a.engine
+	tasks, ctx := a.backgroundTasks, a.workCtx
+	tasks.Add(1)
 	go func() {
-		info := probeDetails(engine, path)
+		defer tasks.Done()
+		info := probeDetailsContext(ctx, engine, path)
+		if ctx.Err() != nil {
+			return
+		}
 		result <- info
 		postMessage(hwnd, msgDetailsReady, 0, 0)
 	}()
@@ -69,7 +76,13 @@ func (a *App) acceptDetails() {
 	}
 }
 func probeDetails(e *AudioEngine, path string) fileDetails {
+	return probeDetailsContext(context.Background(), e, path)
+}
+func probeDetailsContext(ctx context.Context, e *AudioEngine, path string) fileDetails {
 	d := fileDetails{path: path, modified: "—", depth: "—", scanned: time.Now()}
+	if ctx.Err() != nil {
+		return d
+	}
 	st, err := os.Stat(path)
 	if err != nil || st.IsDir() {
 		d.missing = true
@@ -77,11 +90,14 @@ func probeDetails(e *AudioEngine, path string) fileDetails {
 	}
 	d.size = st.Size()
 	d.modified = st.ModTime().Format("2006-01-02 15:04")
+	if ctx.Err() != nil {
+		return d
+	}
 	d.depth = formatWAVBitDepth(path)
 	// Decode-only stream. Never read from or reposition the playing channel.
 	e.probeMu.RLock()
 	defer e.probeMu.RUnlock()
-	if !e.ready.Load() || e.closing.Load() {
+	if ctx.Err() != nil || !e.ready.Load() || e.closing.Load() {
 		return d
 	}
 	runtime.LockOSThread()
@@ -97,6 +113,9 @@ func probeDetails(e *AudioEngine, path string) fileDetails {
 		return d
 	}
 	defer e.pStreamFree.Call(stream)
+	if ctx.Err() != nil {
+		return d
+	}
 	var info bassChannelInfo
 	e.pChannelGetInfo.Call(stream, uintptr(unsafe.Pointer(&info)))
 	d.rate, d.channels = info.Freq, info.Chans

@@ -57,6 +57,12 @@ func (l *Layout) updateButton(label string) {
 		if displayLanguage == english {
 			width = 152
 		}
+		if label == tr("正在停止后台任务并重启…") {
+			width = 202
+			if displayLanguage == english {
+				width = 292
+			}
+		}
 		l.UpdateBtn = makeRect(l.SettingsBtn.Left-width-6, 6, width, toolbarHeight-12)
 	}
 }

@@ -221,7 +221,7 @@ func (a *App) refreshSettingsCheck() {
 	label, enabled := tr("检查更新"), uintptr(1)
 	if a.help.job == "check" {
 		label, enabled = tr("正在检查"), 0
-	} else if a.help.job == "download" {
+	} else if a.help.job != "" || a.help.updateStopRequested {
 		label, enabled = a.help.updateLabel(), 0
 	} else if a.help.readyPath != "" {
 		label = tr("重启更新")
@@ -418,6 +418,11 @@ func settingsProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 		}
 		if s.hwnd == hwnd {
 			switch msg {
+			case WM_LBUTTONDOWN:
+				if a.help.hwnd != 0 && (a.help.page == "offer" || a.help.page == "install" || a.help.page == "download") {
+					a.closeHelp()
+					return 0
+				}
 			case 0x115: // WM_VSCROLL
 				if lp == s.controls[idUpdateScroll] && lp != 0 {
 					s.scrollUpdatePage(int(loword(wp)), int32(wp>>16))

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -57,6 +59,14 @@ func TestUpdateVerifiedCache(t *testing.T) {
 	if path != filepath.Join(dir, r.target.File) {
 		t.Fatal(path)
 	}
+	calls := 0
+	reused, err := fetchSetup(context.Background(), &http.Client{Transport: mockReleaseHTTP(func(req *http.Request) (*http.Response, error) {
+		calls++
+		return nil, errors.New("cache should avoid a network request")
+	})}, r, dir, nil)
+	if err != nil || reused != path || calls != 0 {
+		t.Fatalf("verified cache was not reused: path=%q err=%v calls=%d", reused, err, calls)
+	}
 	f := verifiedInstaller(dir, r)
 	if f == nil {
 		t.Fatal("cached installer not restored")
@@ -87,6 +97,93 @@ func TestUpdateVerifiedCache(t *testing.T) {
 	}
 	if verifiedInstaller(dir, r) != nil {
 		t.Fatal("accepted truncated cache")
+	}
+}
+
+func TestUpdateSilentSetupArguments(t *testing.T) {
+	dir := "C:\\Program Files\\MEI's Auralux Player"
+	args := updateSetupArgs(dir)
+	for _, want := range []string{"/VERYSILENT", "/SP-", "/SUPPRESSMSGBOXES", "/NORESTART ", "/NOCLOSEAPPLICATIONS", "/DIR=\"" + dir + "\""} {
+		if !strings.Contains(args, want) {
+			t.Fatal("missing option", want, args)
+		}
+	}
+}
+
+func TestUpdateCancelQueuedSuccess(t *testing.T) {
+	for _, job := range []string{"download", "prepare"} {
+		a := &App{}
+		h := &a.help
+		h.job, h.page, h.confirmed, h.manual = job, "download", true, true
+		h.release = fixtureRelease([]byte("test"))
+		h.results = make(chan jobResult, 1)
+		h.results <- jobResult{release: h.release, path: "would install"}
+		a.closeHelp()
+		a.finishUpdateJob()
+		if h.installer != nil || h.confirmed || h.readyPath != "" || h.updateStopRequested || h.failure != tr("已取消下载") || !h.retry {
+			t.Fatal(job, "cancel lost", h.failure)
+		}
+	}
+}
+
+func TestUpdateDownloadsCopy(t *testing.T) {
+	for _, good := range []bool{true, false} {
+		dir, downloads := t.TempDir(), t.TempDir()
+		content := []byte("verified")
+		r := fixtureRelease(content)
+		original := append([]byte(nil), content...)
+		if !good {
+			original[1] ^= 1
+		}
+		source := filepath.Join(downloads, r.target.File)
+		if err := os.WriteFile(source, original, 0600); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		c := &http.Client{Transport: mockReleaseHTTP(func(req *http.Request) (*http.Response, error) {
+			calls++
+			return fixtureClient(200, content).Transport.RoundTrip(req)
+		})}
+		path, err := fetchSetupFrom(context.Background(), c, r, dir, downloads, nil)
+		if err != nil || good != (calls == 0) || path != filepath.Join(dir, r.target.File) {
+			t.Fatal(err, calls, path)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != string(content) {
+			t.Fatal(err, string(data))
+		}
+		data, err = os.ReadFile(source)
+		if err != nil || string(data) != string(original) {
+			t.Fatal("modified Downloads", err)
+		}
+	}
+}
+
+func TestUpdateFailureRecovery(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	for _, job := range []string{"save", "stop"} {
+		a := &App{engine: newAudioEngine(), updateClosing: true, wake: make(chan struct{}, 1)}
+		a.analysis = startAnalysis(a.engine)
+		a.analysis.pauseForUpdate(context.Background())
+		h := &a.help
+		h.engineSetupDone = true
+		h.job, h.updateStopRequested, h.readyPath = job, true, "verified-cache"
+		h.updateStopResults = make(chan error, 1)
+		h.updateStopResults <- errUpdateStopTimeout
+		a.finishUpdateShutdown()
+		if a.updateClosing || h.updateCloseReady || h.updateStopRequested || h.installer != nil || h.readyPath == "" || h.failure == "" {
+			t.Fatal("not recovered", job)
+		}
+		select {
+		case <-a.analysis.done:
+			t.Fatal("analysis shutdown on abort")
+		default:
+		}
+		a.analysis.configure(analysisSettings{active: true})
+		if !a.analysis.active.Load() {
+			t.Fatal("analysis not reactivated")
+		}
+		a.analysis.shutdown()
 	}
 }
 
@@ -137,6 +234,11 @@ func TestUpdateStateAndCaption(t *testing.T) {
 	if h.hwnd != 0 || h.updateLabel() != tr("发现新版本") {
 		t.Fatal("automatic update interrupted playback")
 	}
+	a.activateUpdate()
+	if h.page != "offer" || !strings.Contains(nameDialogText(h.body), updatePlatform) || !strings.Contains(nameDialogText(h.body), r.target.SHA256) {
+		t.Fatal("update capsule did not open verified release notes")
+	}
+	a.closeHelp()
 	l := a.calculateLayout(makeRect(0, 0, 1064, 583))
 	if l.headerHit(l.UpdateBtn.Left+5, 18) != htClient || l.headerHit(l.UpdateBtn.Left-5, 18) != htCaption || l.UpdateBtn.Right >= l.SettingsBtn.Left {
 		t.Fatal("incorrect update capsule hit target")

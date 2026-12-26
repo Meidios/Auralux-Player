@@ -24,6 +24,8 @@ const (
 	msgUpdateProgress = WM_APP + 7
 	msgUpdateStartup  = WM_APP + 8
 	msgDetailsReady   = WM_APP + 9
+	msgUpdateShutdown = WM_APP + 10
+	msgResumeEngine   = WM_APP + 11
 )
 
 // A link-time override lets isolated QA builds run beside the installed player.
@@ -32,6 +34,20 @@ var singleInstanceMutexName = "Local\\AuraluxPlayer.SingleInstance"
 var theApp *App
 
 func main() {
+	if runInstallerHelper(os.Args[1:]) {
+		return
+	}
+	go cleanupUpdateHelpers()
+	if session := runPlayer(); session != nil {
+		// All defers (including release of the single-instance mutex) have run.
+		// The helper must still observe our successful process exit.
+		if err := session.commit(); err != nil {
+			messageBox(0, tr("无法准备更新助手"), tr("更新未安装"), MB_OK|MB_ICONERROR)
+		}
+	}
+}
+
+func runPlayer() *installerSession {
 	runtime.LockOSThread()
 	setPerMonitorDPIAwareness()
 
@@ -41,7 +57,7 @@ func main() {
 	if mutex != 0 && mutexErr == syscall.Errno(183) {
 		procCloseHandle.Call(mutex)
 		forwardToExistingInstance(startupFiles)
-		return
+		return nil
 	}
 	if mutex != 0 {
 		defer procCloseHandle.Call(mutex)
@@ -61,7 +77,7 @@ func main() {
 		HIconSm:       appIcon(scaleDPI(16, initialDPI)),
 	}
 	if r, _, _ := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc))); r == 0 {
-		return
+		return nil
 	}
 
 	if installMode == "installed" {
@@ -89,7 +105,7 @@ func main() {
 		0, 0, hInstance, 0,
 	)
 	if hwnd == 0 {
-		return
+		return nil
 	}
 	app.hwnd = hwnd
 	if procGetDpiForWindow.Find() == nil {
@@ -114,8 +130,11 @@ func main() {
 	app.analysis = startAnalysis(app.engine)
 	defer app.analysis.shutdown()
 	renderTickerStop := make(chan struct{})
-	go app.runFrameClock(hwnd, renderTickerStop)
-	defer close(renderTickerStop)
+	renderTickerDone := make(chan struct{})
+	go func() {
+		defer close(renderTickerDone)
+		app.runFrameClock(hwnd, renderTickerStop)
+	}()
 
 	showCmd := uintptr(SW_SHOW)
 	if app.windowPlacementValid && app.windowMaximized {
@@ -127,9 +146,11 @@ func main() {
 	postMessage(hwnd, msgUpdateStartup, 0, 0)
 
 	var msg MSG
+	var normalExit bool
 	for {
 		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(r) <= 0 {
+			normalExit = r == 0 && msg.WParam == 0
 			break
 		}
 		if app.settingsMessage(&msg) || app.helpMessage(&msg) {
@@ -138,7 +159,18 @@ func main() {
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
-	app.launchPendingInstaller()
+	close(renderTickerStop)
+	<-renderTickerDone
+	// Let the window finish closing before final native driver teardown.
+	// The helper still has no commit while this work is outstanding.
+	if app.help.updateDestroyed && app.engine != nil {
+		app.engine.Close()
+	}
+	if normalExit && app.help.updateCloseReady && app.help.updateDestroyed {
+		return app.help.installer
+	}
+	app.help.installer.abort()
+	return nil
 }
 
 func mustLoadCursor(id uintptr) uintptr { r, _, _ := procLoadCursorW.Call(0, id); return r }

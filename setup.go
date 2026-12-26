@@ -5,6 +5,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,7 +39,7 @@ func executableDir() string {
 	return filepath.Dir(exe)
 }
 
-func ensureAudioRuntime(runtimeDir string, status func(string)) error {
+func ensureAudioRuntime(ctx context.Context, runtimeDir string, status func(string)) error {
 	if err := os.MkdirAll(runtimeDir, 0755); err != nil {
 		return err
 	}
@@ -59,6 +60,9 @@ func ensureAudioRuntime(runtimeDir string, status func(string)) error {
 	client := &http.Client{Timeout: 90 * time.Second}
 	optionalFailed := false
 	for idx, pkg := range runtimePackages {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		target := filepath.Join(runtimeDir, pkg.DLL)
 		if validDLL(target) {
 			continue
@@ -66,7 +70,7 @@ func ensureAudioRuntime(runtimeDir string, status func(string)) error {
 		if status != nil {
 			status(fmt.Sprintf("Installing %s (%d/%d)…", pkg.Name, idx+1, len(runtimePackages)))
 		}
-		if err := installRuntimePackage(client, pkg, target, status); err != nil {
+		if err := installRuntimePackage(ctx, client, pkg, target, status); err != nil {
 			if pkg.Optional {
 				optionalFailed = true
 				if status != nil {
@@ -87,8 +91,8 @@ func ensureAudioRuntime(runtimeDir string, status func(string)) error {
 	return nil
 }
 
-func installRuntimePackage(client *http.Client, pkg runtimePackage, target string, status func(string)) error {
-	req, err := http.NewRequest("GET", pkg.URL, nil)
+func installRuntimePackage(ctx context.Context, client *http.Client, pkg runtimePackage, target string, status func(string)) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", pkg.URL, nil)
 	if err != nil {
 		return err
 	}
@@ -108,6 +112,9 @@ func installRuntimePackage(client *http.Client, pkg runtimePackage, target strin
 	dll, err := extractX64DLL(data, pkg.DLL)
 	if err != nil {
 		return fmt.Errorf("Could not install %s: %w", pkg.Name, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	tmp := target + ".tmp"
 	if err := os.WriteFile(tmp, dll, 0644); err != nil {

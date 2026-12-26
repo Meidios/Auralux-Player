@@ -27,7 +27,6 @@ var (
 
 type textStyle struct {
 	size, weight, alignment int
-	numeric                 bool
 }
 type nativeCanvas struct {
 	factory, writer, target *nativeObject
@@ -109,13 +108,14 @@ func (c *nativeCanvas) format(style textStyle) *nativeObject {
 		return f
 	}
 	var f *nativeObject
-	family := workspaceFace
-	if style.numeric {
-		family = readoutFace
+	collection := uiCollection()
+	if collection == nil {
+		c.drawFailed = true
+		return nil
 	}
-	face := utf16Ptr(family)
+	face := utf16Ptr(workspaceFace)
 	locale := utf16Ptr("en-US")
-	hr, _, _ := syscall.SyscallN(c.writer.v[15], c.writer.addr(), uintptr(unsafe.Pointer(face)), 0, uintptr(style.weight), 0, 5, uintptr(math.Float32bits(float32(style.size))), uintptr(unsafe.Pointer(locale)), uintptr(unsafe.Pointer(&f)))
+	hr, _, _ := syscall.SyscallN(c.writer.v[15], c.writer.addr(), uintptr(unsafe.Pointer(face)), collection.addr(), uintptr(style.weight), 0, 5, uintptr(math.Float32bits(float32(style.size))), uintptr(unsafe.Pointer(locale)), uintptr(unsafe.Pointer(&f)))
 	if failed(hr) {
 		c.drawFailed = true
 		return nil
@@ -187,13 +187,10 @@ func (c *nativeCanvas) solid(r RECT, color uint32, radius float32) {
 	syscall.SyscallN(c.target.v[method], c.target.addr(), uintptr(unsafe.Pointer(&box)), b.addr())
 }
 func (c *nativeCanvas) label(r RECT, s string, col uint32, size, weight, alignment int) {
-	c.drawText(r, s, col, textStyle{size, weight, alignment, false})
-}
-func (c *nativeCanvas) drawText(r RECT, s string, col uint32, style textStyle) {
 	if s == "" || rectW(r) <= 0 || rectH(r) <= 0 {
 		return
 	}
-	f := c.format(style)
+	f := c.format(textStyle{size, weight, alignment})
 	b := c.brush(col)
 	if f == nil || b == nil {
 		return

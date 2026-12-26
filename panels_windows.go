@@ -59,7 +59,7 @@ func (p panelPainter) label(r RECT, s string, col uint32, size, weight, align in
 
 func (p panelPainter) readout(r RECT, s string, col uint32, size, weight, alignment int) {
 	if p.native != nil {
-		p.native.drawText(r, s, col, textStyle{size, weight, alignment, true})
+		p.native.label(r, s, col, size, weight, alignment)
 		return
 	}
 	f := p.app.fontNumber

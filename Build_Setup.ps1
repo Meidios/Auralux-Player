@@ -1,5 +1,10 @@
 param([string]$OutputDir = (Join-Path $PSScriptRoot 'dist'), [string]$Compiler, [string]$Go, [string]$LocalRuntimeDir)
 $ErrorActionPreference = 'Stop'
+function Assert-AuraluxFileVersion([string]$Path, [string]$Expected) {
+    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
+    $actual = ($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.'
+    if ($actual -ne "$Expected.0") { throw "Unexpected version $actual for $Path" }
+}
 if (!$Go) {
     $command = Get-Command go -ErrorAction SilentlyContinue
     if ($command) { $Go = $command.Source } else { $Go = Join-Path $PSScriptRoot '..\.build-tools\go\bin\go.exe' }
@@ -25,10 +30,12 @@ try {
     $probe = & "$PSScriptRoot\Build_UpdateProbe.ps1" -Go $Go -Archive (Join-Path $out 'update-probes')
     Write-Host "Native verification program (outside payload): $probe"
     & "$PSScriptRoot\Embed_Windows_Icon.ps1" -ExePath $exe -IconPath "$PSScriptRoot\Auralux.ico"
+    Assert-AuraluxFileVersion $exe $version
     & $Compiler '/Qp' "/DAppVersion=$version" "/DPayload=$($payload.FullName)" @runtimeArgs "/O$($payload.FullName)" "$PSScriptRoot\installer\AuraluxPlayer.iss"
     if ($LASTEXITCODE) { throw 'Inno Setup failed.' }
     $name = "AuraluxPlayer-$version-windows-x64-setup.exe"
     $built = Join-Path $payload.FullName $name
+    Assert-AuraluxFileVersion $built $version
     $destination = Join-Path $out $name
     $expected = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash
     Copy-Item -LiteralPath $built -Destination $destination -Force

@@ -48,6 +48,7 @@ Source: "{#Payload}\AuraluxPlayer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"
 Source: "..\assets\ui\*-license.txt"; DestDir: "{app}\assets\ui"
+Source: "..\assets\fonts\*-OFL.txt"; DestDir: "{app}\assets\fonts"
 Source: "..\assets\AuraluxAudio.ico"; DestDir: "{app}\assets"
 Source: "..\support\*.ps1"; DestDir: "{app}\support"; Flags: ignoreversion
 #ifdef LocalRuntimeDir

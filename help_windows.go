@@ -30,26 +30,31 @@ var registerHelpClass = sync.OnceValue(func() bool {
 })
 
 type jobResult struct {
+	session *installerSession
 	release stableRelease
 	path    string
 	err     error
 }
 type helpController struct {
-	dpi                                                       uint32
-	title, text                                               string
-	buttons                                                   []helpAction
-	hwnd, body, combo, font, titleFont                        uintptr
-	controls                                                  []uintptr
-	actions                                                   map[int]func()
-	page, version, upgradeFrom, job                           string
-	prefs                                                     updatePrefs
-	release                                                   stableRelease
-	initialized, engineSetupDone, startChecked, manual, retry bool
-	readyPath, status, failure                                string
-	percent                                                   int
-	installer                                                 *os.File
-	cancel                                                    context.CancelFunc
-	results                                                   chan jobResult
+	engineResultPending                                                         bool
+	engineResult                                                                uintptr
+	dpi                                                                         uint32
+	title, text                                                                 string
+	buttons                                                                     []helpAction
+	hwnd, body, combo, font, titleFont                                          uintptr
+	controls                                                                    []uintptr
+	actions                                                                     map[int]func()
+	page, version, upgradeFrom, job                                             string
+	prefs                                                                       updatePrefs
+	release                                                                     stableRelease
+	initialized, engineSetupDone, startChecked, manual, retry                   bool
+	confirmed, canceled, updateStopRequested, updateCloseReady, updateDestroyed bool
+	readyPath, status, failure                                                  string
+	percent                                                                     int
+	installer                                                                   *installerSession
+	cancel                                                                      context.CancelFunc
+	results                                                                     chan jobResult
+	updateStopResults                                                           chan error
 }
 
 func setText(h uintptr, s string) { setWinText.Call(h, uintptr(unsafe.Pointer(utf16Ptr(s)))) }
@@ -79,7 +84,7 @@ func (a *App) initUpdates() {
 }
 func (a *App) autoCheckWhenReady() {
 	h := &a.help
-	if !h.initialized || !h.engineSetupDone || h.startChecked || h.page == "upgraded" {
+	if !h.initialized || !h.engineSetupDone || h.startChecked || h.page == "upgraded" || h.updateStopRequested || h.job == "prepare" || h.readyPath != "" {
 		return
 	}
 	h.startChecked = true
@@ -106,6 +111,13 @@ func (a *App) releaseLink(u string) helpAction {
 }
 func (a *App) closeHelp() {
 	h := &a.help
+	if h.page == "download" && (h.job == "download" || h.job == "prepare") {
+		h.confirmed = false
+		h.canceled = true
+		if h.cancel != nil {
+			h.cancel()
+		}
+	}
 	if h.hwnd != 0 {
 		procDestroyWindow.Call(h.hwnd)
 	}
@@ -273,12 +285,9 @@ func (a *App) layoutHelp(dpi uint32, page, title, body string, buttons ...helpAc
 	}
 	// Short notices use a compact window; long notes retain a scrollable reader.
 	width, height := int32(550), int32(328)
-	short := page == "install" || page == "checking" || page == "current" || page == "download"
+	short := page == "checking" || page == "current" || page == "download"
 	if short {
 		width, height = 470, 142
-		if page == "install" {
-			height = 194
-		}
 	} else if page == "about" {
 		width, height = 500, 260
 	}

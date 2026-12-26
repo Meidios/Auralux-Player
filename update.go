@@ -9,15 +9,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const appVersion = "2.0.1"
+const appVersion = "2.0.2"
 const projectURL = "https://github.com/Meidios/Auralux-Player"
 const releasesURL = projectURL + "/releases"
 const latestAPI = "https://api.github.com/repos/Meidios/Auralux-Player/releases/latest"
@@ -181,49 +179,4 @@ func streamSetup(ctx context.Context, c *http.Client, a releaseAsset, dst io.Wri
 		return errIntegrity
 	}
 	return nil
-}
-
-func fetchSetup(ctx context.Context, c *http.Client, r stableRelease, dir string, progress func(int64)) (string, error) {
-	a, ok := r.setup()
-	if !ok || !newer(r.version(), appVersion) {
-		return "", errInvalid
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	f, err := os.CreateTemp(dir, "Auralux-*.part")
-	if err != nil {
-		return "", err
-	}
-	name := f.Name()
-	defer func() { f.Close(); os.Remove(name) }()
-	err = streamSetup(ctx, c, a, f, progress)
-	var local *os.PathError
-	if err != nil && ctx.Err() == nil && r.cos && r.github && !errors.As(err, &local) {
-		if e := f.Truncate(0); e != nil {
-			return "", e
-		}
-		if _, e := f.Seek(0, io.SeekStart); e != nil {
-			return "", e
-		}
-		if progress != nil {
-			progress(0)
-		}
-		a.URL = githubURL(r.version(), a.Name)
-		err = streamSetup(ctx, c, a, f, progress)
-	}
-	if err != nil {
-		return "", err
-	}
-	if err = f.Close(); err != nil {
-		return "", err
-	}
-	if err = ctx.Err(); err != nil {
-		return "", err
-	}
-	path := filepath.Join(dir, a.Name)
-	if err = os.Rename(name, path); err != nil {
-		return "", err
-	}
-	return path, nil
 }

@@ -1,5 +1,13 @@
 # Third-party notices
 
+## Inter and Noto Sans SC
+
+The embedded Auralux UI faces combine [Inter](https://github.com/google/fonts/tree/main/ofl/inter)
+Latin and tabular figures with [Noto Sans SC](https://github.com/google/fonts/tree/main/ofl/notosanssc)
+Chinese glyphs. Both modified faces are distributed under the SIL Open Font License 1.1.
+Copyright and license texts are embedded in the font metadata and included in
+[inter-OFL.txt](assets/fonts/inter-OFL.txt) and [notosanssc-OFL.txt](assets/fonts/notosanssc-OFL.txt).
+
 ## BASS 2.4 — Un4seen Developments Ltd
 
 Auralux Player dynamically uses BASS for audio decoding, playback, FFT data and custom DSP. The standard build downloads missing libraries directly from the official Un4seen server on first launch. Local offline test packages can include the libraries. This source repository contains no BASS binaries.

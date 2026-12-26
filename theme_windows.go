@@ -156,17 +156,12 @@ func setTheme(mode int) {
 
 func init() { setTheme(0) }
 
-// Installed Windows faces. Native text rendering supplies glyph fallback for
-// filenames in other scripts. Fixed-pitch timecodes never shift while playing.
-const workspaceFace = "Segoe UI"
-const readoutFace = "Consolas"
-
 func (a *App) initWorkspaceFonts() {
-	a.fontTitle = createFontFace(workspaceFace, 20, FW_SEMIBOLD)
-	a.fontSection = createFontFace(workspaceFace, 15, FW_SEMIBOLD)
-	a.fontBody = createFontFace(workspaceFace, 14, FW_NORMAL)
-	a.fontSmall = createFontFace(workspaceFace, 13, FW_NORMAL)
-	a.fontMetric = createFontFace(readoutFace, 20, FW_SEMIBOLD)
-	a.fontNumber = createFontFace(readoutFace, 14, FW_NORMAL)
-	a.fontTiny = createFontFace(workspaceFace, 12, FW_NORMAL)
+	a.fontTitle = createFont(20, FW_SEMIBOLD)
+	a.fontSection = createFont(15, FW_SEMIBOLD)
+	a.fontBody = createFont(14, FW_NORMAL)
+	a.fontSmall = createFont(13, FW_NORMAL)
+	a.fontMetric = createFont(20, FW_SEMIBOLD)
+	a.fontNumber = createFont(14, FW_NORMAL)
+	a.fontTiny = createFont(12, FW_NORMAL)
 }

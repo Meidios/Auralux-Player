@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -115,6 +116,12 @@ type App struct {
 	engineReady                                atomic.Bool
 	analysis                                   *analysisPipeline
 	analysisRevision                           uint64
+	backgroundTasks                            *sync.WaitGroup
+	workCtx                                    context.Context
+	workCancel                                 context.CancelFunc
+	updateDrain                                <-chan struct{}
+	waveCancel                                 context.CancelFunc
+	updateClosing                              bool
 
 	statusMu    sync.RWMutex
 	status      string
@@ -267,6 +274,7 @@ type App struct {
 func newWorkspace() *App {
 	a := &App{wake: make(chan struct{}, 1), engine: newAudioEngine(), playlists: []Playlist{newDefaultPlaylist()}, activePlaylistID: defaultPlaylistID, playbackPlaylistID: defaultPlaylistID, current: -1, continuousPlay: true, dpi: 96, status: "Preparing audio engine…", lufsM: -120, lufsS: -120, lufsI: -120, lra: 0, truePeak: -120, hover: hoverOutsidePoint(), paintedHover: hoverOutsidePoint(),
 		playlistWidth: 282, rightWidth: 414, fileInfoHeight: 242, loudnessHeight: 0, meterHeight: 306, stereoHeight: 238, loudnessWindow: 3, loudnessHZoom: 1, loudnessYMin: -60, loudnessYMax: 0, loudnessCustomTarget: -18, spectrumFFT: 1, spectrumSmoothing: 1, spectrumTilt: 2, spectrogramTimeWindow: 1, spectrogramRange: 90, waveZoom: 1, deviceName: "Output Device", inputDeviceName: "NONE", lastNonZeroVolume: defaultPlaybackVolume}
+	a.resetBackgroundTasks()
 	a.motion.enabled = clientAnimationsEnabled()
 	a.stereoNormalizeGain = 1
 	a.initWorkspaceFonts()
@@ -336,17 +344,13 @@ func (a *App) setDPI(dpi uint32) {
 	a.dpi = dpi
 }
 
-func createFontFace(faceName string, size int32, weight int32) uintptr {
-	face := utf16Ptr(faceName)
+func createFont(size int32, weight int32) uintptr {
+	face := utf16Ptr(gdiFamily())
 	r, _, _ := procCreateFontW.Call(
 		uintptr(uint32(-size)), 0, 0, 0, uintptr(weight), 0, 0, 0, DEFAULT_CHARSET,
 		0, 0, CLEARTYPE_QUALITY, 0, uintptr(unsafe.Pointer(face)),
 	)
 	return r
-}
-
-func createFont(size int32, weight int32) uintptr {
-	return createFontFace("Microsoft YaHei UI", size, weight)
 }
 
 type playlistEntryState struct {
@@ -597,15 +601,18 @@ func (a *App) applyPlaylistState(state playlistState) {
 }
 
 func (a *App) savePlaylistState() error {
-	state := a.playlistStateSnapshot()
+	return writePlaylistSnapshot(stateConfigDir(), a.playlistStateSnapshot())
+}
+
+func writePlaylistSnapshot(dir string, state playlistState) error {
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err = os.MkdirAll(stateConfigDir(), 0755); err != nil {
+	if err = os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	path := a.playlistStatePath()
+	path := filepath.Join(dir, playlistConfigName)
 	tmp := path + ".tmp"
 	if err = os.WriteFile(tmp, data, 0644); err != nil {
 		return err
@@ -842,6 +849,9 @@ func (a *App) saveLayoutConfig() {
 }
 
 func (a *App) writeLayoutConfig(dir string, theme int) error {
+	return writeLayoutSnapshot(dir, a.layoutSnapshot(theme))
+}
+func (a *App) layoutSnapshot(theme int) layoutConfig {
 	view := a.analyzerView
 	if a.inputForcedAnalyzer {
 		view = a.analyzerViewBeforeInput
@@ -860,8 +870,12 @@ func (a *App) writeLayoutConfig(dir string, theme int) error {
 		WindowX: a.windowX, WindowY: a.windowY, WindowWidth: a.windowW, WindowHeight: a.windowH, WindowMaximized: a.windowMaximized,
 	}
 	if rectW(a.settings.bounds) > 0 {
-		cfg.SettingsBounds = &a.settings.bounds
+		bounds := a.settings.bounds
+		cfg.SettingsBounds = &bounds
 	}
+	return cfg
+}
+func writeLayoutSnapshot(dir string, cfg layoutConfig) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -869,7 +883,20 @@ func (a *App) writeLayoutConfig(dir string, theme int) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, layoutConfigName), data, 0644)
+	f, err := os.CreateTemp(dir, "layout-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(data)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), filepath.Join(dir, layoutConfigName))
 }
 
 func primaryWorkArea() RECT {
@@ -1005,12 +1032,37 @@ func (a *App) getStatus() (string, bool) {
 	return a.status, a.statusError
 }
 
+func (a *App) resetBackgroundTasks() {
+	a.backgroundTasks = &sync.WaitGroup{}
+	a.workCtx, a.workCancel = context.WithCancel(context.Background())
+}
+
 func (a *App) startEngineSetup() {
+	if a.updateClosing {
+		return
+	}
+	ctx := a.workCtx
+	tasks := a.backgroundTasks
+	tasks.Add(1)
 	go func() {
+		defer tasks.Done()
 		runtimeDir := audioRuntimeDir(executableDir())
-		err := ensureAudioRuntime(runtimeDir, func(s string) { a.setStatus(s, false) })
+		err := ensureAudioRuntime(ctx, runtimeDir, func(s string) {
+			if ctx.Err() == nil {
+				a.setStatus(s, false)
+			}
+		})
+		if ctx.Err() != nil {
+			return
+		}
 		if err == nil {
 			err = a.engine.Load(runtimeDir, a.hwnd)
+		}
+		if ctx.Err() != nil {
+			if err == nil {
+				a.engineReady.Store(true)
+			}
+			return
 		}
 		if err != nil {
 			a.setStatus("Audio engine failed to start: "+err.Error(), true)
@@ -1025,6 +1077,9 @@ func (a *App) startEngineSetup() {
 }
 
 func (a *App) handleMessage(hwnd uintptr, msg uint32, wparam, lparam uintptr) (bool, uintptr) {
+	if a.updateClosing && (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE || msg == WM_MOUSEWHEEL || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP || msg == WM_RBUTTONUP || msg == WM_KEYDOWN || msg == WM_DROPFILES || msg == WM_COPYDATA) {
+		return true, 0
+	}
 	switch msg {
 	case WM_MOUSEMOVE, WM_MOUSELEAVE, WM_MOUSEWHEEL, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_KEYDOWN, WM_DROPFILES, WM_COPYDATA, msgEngineReady, msgPlaybackEnd, WM_SIZE:
 		defer a.wakeFrames()
@@ -1047,6 +1102,9 @@ func (a *App) handleMessage(hwnd uintptr, msg uint32, wparam, lparam uintptr) (b
 		return true, 0
 	case msgUpdateProgress:
 		a.showDownloadProgress(int(wparam))
+		return true, 0
+	case msgUpdateShutdown:
+		a.finishUpdateShutdown()
 		return true, 0
 	case WM_ERASEBKGND:
 		return true, 1
@@ -1099,15 +1157,25 @@ func (a *App) handleMessage(hwnd uintptr, msg uint32, wparam, lparam uintptr) (b
 		return true, 0
 	case msgRenderTick:
 		a.renderTickQueued.Store(false)
+		if a.updateClosing {
+			return true, 0
+		}
 		a.flushHoverInvalidation()
 		a.onTick(a.renderTickSerial.Load())
 		moving := a.advanceMotion(time.Now())
 		a.idle.Store(!moving && !a.wasAnalysisActive && a.stereoLineFadeUntil == 0 && !a.hoverDirty)
 		return true, 0
 	case msgPlaybackEnd:
+		if a.updateClosing {
+			return true, 0
+		}
 		a.onPlaybackEnded(uint64(wparam), uint32(lparam))
 		return true, 0
 	case WM_LBUTTONDOWN:
+		if a.help.hwnd != 0 && (a.help.page == "offer" || a.help.page == "install" || a.help.page == "download") {
+			a.closeHelp()
+			return true, 0
+		}
 		a.motion.hintUntil = time.Time{}
 		a.clearNavigation()
 		x, y := a.mousePoint(lparam)
@@ -1277,7 +1345,20 @@ func (a *App) handleMessage(hwnd uintptr, msg uint32, wparam, lparam uintptr) (b
 	case WM_DROPFILES:
 		a.onDrop(wparam)
 		return true, 0
+	case msgResumeEngine:
+		if !a.updateClosing && !a.help.engineSetupDone {
+			if a.engineReady.Load() {
+				postMessage(hwnd, msgEngineReady, 1, 0)
+			} else {
+				a.startEngineSetup()
+			}
+		}
+		return true, 0
 	case msgEngineReady:
+		if a.updateClosing {
+			a.help.engineResultPending, a.help.engineResult = true, wparam
+			return true, 0
+		}
 		a.clearNavigation()
 		a.help.engineSetupDone = true
 		a.autoCheckWhenReady()
@@ -1313,6 +1394,9 @@ func (a *App) handleMessage(hwnd uintptr, msg uint32, wparam, lparam uintptr) (b
 		invalidate(hwnd)
 		return true, 0
 	case msgWaveReady:
+		if a.updateClosing {
+			return true, 0
+		}
 		if a.analyzerView == analyzerViewTrackSpectrogram {
 			a.ensureTrackSpectrogram()
 		}
@@ -1326,10 +1410,18 @@ func (a *App) handleMessage(hwnd uintptr, msg uint32, wparam, lparam uintptr) (b
 		invalidate(hwnd)
 		return true, 0
 	case WM_CLOSE:
-		a.captureWindowPlacement(hwnd)
-		a.saveLayoutConfig()
+		if a.help.updateStopRequested && !a.help.updateCloseReady {
+			return true, 0
+		}
+		if !a.help.updateCloseReady {
+			a.captureWindowPlacement(hwnd)
+			a.saveLayoutConfig()
+		}
 		return false, 0
 	case WM_DESTROY:
+		if a.workCancel != nil {
+			a.workCancel()
+		}
 		a.revokeFileTarget()
 		a.oleReady = false
 		atomic.AddUint64(&a.waveToken, 1)
@@ -1338,13 +1430,16 @@ func (a *App) handleMessage(hwnd uintptr, msg uint32, wparam, lparam uintptr) (b
 		if a.help.cancel != nil {
 			a.help.cancel()
 		}
-		a.captureWindowPlacement(hwnd)
-		a.saveLayoutConfig()
-		a.savePlaylistState()
-		if a.engine != nil {
+		if !a.help.updateCloseReady {
+			a.captureWindowPlacement(hwnd)
+			a.saveLayoutConfig()
+			a.savePlaylistState()
+		}
+		if a.engine != nil && !a.help.updateCloseReady {
 			a.engine.Close()
 		}
 		a.releaseGraphics()
+		a.help.updateDestroyed = a.help.updateCloseReady
 		procPostQuitMessage.Call(0)
 		return true, 0
 	}
@@ -2181,6 +2276,9 @@ func (a *App) loadTrack(index int, play bool) {
 }
 
 func (a *App) loadTrackFromPlaylist(playlistID string, index int, play bool) {
+	if a.updateClosing {
+		return
+	}
 	if !a.engineReady.Load() {
 		a.setStatus("The audio engine is not ready.", true)
 		return
@@ -2350,6 +2448,14 @@ func pruneWaveformCache(dir string, keep int) {
 
 func (a *App) startWaveform(path string) {
 	const waveformBins = 12000
+	if a.updateClosing {
+		return
+	}
+	if a.waveCancel != nil {
+		a.waveCancel()
+	}
+	waveCtx, cancelWave := context.WithCancel(context.Background())
+	a.waveCancel = cancelWave
 	token := atomic.AddUint64(&a.waveToken, 1)
 	spectrogramToken := atomic.AddUint64(&a.spectrogramToken, 1)
 	_, streamChannels := a.engine.StreamInfo()
@@ -2369,10 +2475,16 @@ func (a *App) startWaveform(path string) {
 	a.spectrogramError = ""
 	a.spectrogramMu.Unlock()
 	a.resetLiveSpectrogram()
+	tasks := a.backgroundTasks
+	tasks.Add(1)
 	go func() {
+		defer tasks.Done()
 		cachedSpectrogram, spectrogramCacheHit := loadSpectrogramCache(path)
+		if waveCtx.Err() != nil {
+			return
+		}
 		if waveform, ok := loadWaveformCache(path, waveformBins); ok {
-			if atomic.LoadUint64(&a.waveToken) != token {
+			if waveCtx.Err() != nil || atomic.LoadUint64(&a.waveToken) != token {
 				return
 			}
 			a.waveMu.Lock()
@@ -2393,7 +2505,7 @@ func (a *App) startWaveform(path string) {
 			return
 		}
 		waveform, spectrogram, err := a.engine.decodeVisuals(path, waveformBins, func(p float64) {
-			if atomic.LoadUint64(&a.waveToken) != token {
+			if waveCtx.Err() != nil || atomic.LoadUint64(&a.waveToken) != token {
 				return
 			}
 			a.waveMu.Lock()
@@ -2402,8 +2514,8 @@ func (a *App) startWaveform(path string) {
 			a.spectrogramMu.Lock()
 			a.spectrogramProgress = p
 			a.spectrogramMu.Unlock()
-		}, func() bool { return atomic.LoadUint64(&a.waveToken) != token })
-		if atomic.LoadUint64(&a.waveToken) != token {
+		}, func() bool { return waveCtx.Err() != nil || atomic.LoadUint64(&a.waveToken) != token })
+		if waveCtx.Err() != nil || atomic.LoadUint64(&a.waveToken) != token {
 			return
 		}
 		a.waveMu.Lock()
@@ -2443,7 +2555,7 @@ func (a *App) currentTrackPath() string {
 }
 
 func (a *App) ensureTrackSpectrogram() {
-	if a.engine.InputActive() {
+	if a.updateClosing || a.engine.InputActive() {
 		return
 	}
 	path := a.currentTrackPath()
@@ -2463,9 +2575,17 @@ func (a *App) ensureTrackSpectrogram() {
 	a.spectrogramProgress = 0
 	a.spectrogramError = ""
 	a.spectrogramMu.Unlock()
+	if a.waveCancel != nil {
+		a.waveCancel()
+	}
+	spectrogramCtx, cancelSpectrogram := context.WithCancel(context.Background())
+	a.waveCancel = cancelSpectrogram
+	tasks := a.backgroundTasks
+	tasks.Add(1)
 	go func() {
+		defer tasks.Done()
 		if cached, ok := loadSpectrogramCache(path); ok {
-			if atomic.LoadUint64(&a.spectrogramToken) != token {
+			if spectrogramCtx.Err() != nil || atomic.LoadUint64(&a.spectrogramToken) != token {
 				return
 			}
 			a.spectrogramMu.Lock()
@@ -2477,14 +2597,14 @@ func (a *App) ensureTrackSpectrogram() {
 			return
 		}
 		_, spectrogram, err := a.engine.decodeVisuals(path, 12000, func(p float64) {
-			if atomic.LoadUint64(&a.spectrogramToken) != token {
+			if spectrogramCtx.Err() != nil || atomic.LoadUint64(&a.spectrogramToken) != token {
 				return
 			}
 			a.spectrogramMu.Lock()
 			a.spectrogramProgress = p
 			a.spectrogramMu.Unlock()
-		}, func() bool { return atomic.LoadUint64(&a.spectrogramToken) != token })
-		if atomic.LoadUint64(&a.spectrogramToken) != token {
+		}, func() bool { return spectrogramCtx.Err() != nil || atomic.LoadUint64(&a.spectrogramToken) != token })
+		if spectrogramCtx.Err() != nil || atomic.LoadUint64(&a.spectrogramToken) != token {
 			return
 		}
 		a.spectrogramMu.Lock()
@@ -2558,6 +2678,9 @@ func (a *App) togglePlayback() {
 	}
 }
 func (a *App) clearCurrentVisualState() {
+	if a.waveCancel != nil {
+		a.waveCancel()
+	}
 	atomic.AddUint64(&a.waveToken, 1)
 	atomic.AddUint64(&a.spectrogramToken, 1)
 	a.waveMu.Lock()

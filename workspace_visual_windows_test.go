@@ -167,7 +167,9 @@ func TestWorkspacePlayingPreview(t *testing.T) {
 			binary.LittleEndian.PutUint16(data[44+4*i+2*ch:], uint16(int16(v*32767)))
 		}
 	}
-	path := filepath.Join(t.TempDir(), "Stereo_Pulse_48k.wav")
+	// Exercise mixed-script names in the GDI header/list and DirectWrite inspector.
+	const trackName = "立体声脉冲 Stereo Pulse 48k"
+	path := filepath.Join(t.TempDir(), trackName+".wav")
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +184,7 @@ func TestWorkspacePlayingPreview(t *testing.T) {
 		t.Fatal("failed to mute the test stream")
 	}
 	p := a.activePlaylist()
-	p.Tracks = append(p.Tracks, Track{Name: "Stereo_Pulse_48k", Path: path})
+	p.Tracks = append(p.Tracks, Track{Name: trackName, Path: path})
 	a.current = 3
 	p.Selected = 3
 	a.inspector.entries[path] = probeDetails(e, path)
@@ -199,7 +201,9 @@ func TestWorkspacePlayingPreview(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	for i := 1; i <= 288; i++ {
+	// Let the 3 s short-term and range meters populate before capture.
+	const previewTicks = 4 * 120
+	for i := 1; i <= previewTicks; i++ {
 		a.analysis.pulse()
 		a.onTick(uint64(i))
 		time.Sleep(time.Until(start.Add(time.Duration(i) * time.Second / 120)))
@@ -217,7 +221,7 @@ func TestWorkspacePlayingPreview(t *testing.T) {
 	a.themeMode = 1
 	a.applyTheme()
 	a.layout = a.calculateLayout(RECT{Right: 1064, Bottom: 583})
-	for i := 289; i <= 312; i++ {
+	for i := previewTicks + 1; i <= previewTicks+24; i++ {
 		a.analysis.pulse()
 		a.onTick(uint64(i))
 		time.Sleep(time.Second / 120)
@@ -225,7 +229,7 @@ func TestWorkspacePlayingPreview(t *testing.T) {
 	render("compact", 1064, 583)
 	// Recompose the scope at the full window size before capturing it.
 	a.layout = a.calculateLayout(RECT{Right: 1500, Bottom: 900})
-	for i := 313; i <= 336; i++ {
+	for i := previewTicks + 25; i <= previewTicks+48; i++ {
 		a.analysis.pulse()
 		a.onTick(uint64(i))
 		time.Sleep(time.Second / 120)
